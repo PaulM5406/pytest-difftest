@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -15,9 +16,12 @@ class StorageAuthenticationError(Exception):
 
 
 def file_version(path: Path) -> str:
-    """Identify a file revision, including replacements preserving the original mtime."""
-    stat = path.stat()
-    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+    """Track bytes across SQLite metadata changes and timestamp-preserving copies."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def cached_tag(path: Path, source: str) -> str | None:

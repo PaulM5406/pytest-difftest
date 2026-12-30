@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Keep failed, unrecorded and unfinished tests eligible after partial or interrupted runs. Reject setup previews during baseline generation.
 - Track cross-module fixtures, collection calls, cached helpers and imports more precisely.
 - Fall back to the full scope when source files disappear from the scan, imports can fail or collection settings change.
+- Keep snapshot paths relative when the checkout root is a symlink and reuse identical downloads across filesystem metadata changes on macOS.
 
 ## [v0.3.0] - 2026-02-23
 

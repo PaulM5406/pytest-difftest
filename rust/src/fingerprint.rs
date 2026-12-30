@@ -137,7 +137,9 @@ fn save_baseline_internal(
     }
 
     let find_start = Instant::now();
-    let python_files = scan_python_files(project_root, false)?.files;
+    let scan = scan_python_files(project_root, false)?;
+    let project_root = scan.root.to_str().context("Non-UTF-8 project root")?;
+    let python_files = scan.files;
     if verbose {
         eprintln!(
             "pytest-difftest: Scanning {} Python files... ({:.3}s)",
@@ -362,9 +364,11 @@ fn detect_changes_internal(
 
     // Find all Python files in the project
     let SourceScan {
+        root,
         files: python_files,
         directory_link,
     } = scan_python_files(project_root, false)?;
+    let project_root = root.to_str().context("Non-UTF-8 project root")?;
 
     // Load ALL baselines in a single query (much faster than N queries)
     let baselines = db.get_all_baseline_fingerprints()?;
@@ -493,6 +497,9 @@ fn check_file_changed_with_baseline(
 /// A test module outside the collection scope can still export helpers,
 /// fixtures or constants to a selected test. Fingerprint all project files.
 struct SourceScan {
+    // Use the very same root for walking and deriving relative keys. On
+    // macOS /var and /private/var can identify the same checkout.
+    root: PathBuf,
     files: Vec<PathBuf>,
     directory_link: bool,
 }
@@ -586,6 +593,7 @@ fn scan_python_files(root: &str, preflight: bool) -> Result<SourceScan> {
     }
 
     Ok(SourceScan {
+        root: root_path,
         files,
         directory_link,
     })
@@ -602,7 +610,7 @@ pub fn sources_unchanged(root: &str, hashes: HashMap<String, String>) -> bool {
         return false;
     }
     scan.files.par_iter().all(|path| {
-        let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+        let Some(name) = path.strip_prefix(&scan.root).ok().and_then(Path::to_str) else {
             return false;
         };
         let Some(expected) = hashes.get(name) else {

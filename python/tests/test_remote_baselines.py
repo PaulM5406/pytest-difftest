@@ -178,6 +178,28 @@ def test_cache_hit_skips_sqlite_import_until_local_baseline_changes(tmp_path, im
     assert import_remote(source).get_baseline_fingerprint("one.py")
 
 
+def test_metadata_only_changes_keep_the_cache_but_replaced_bytes_invalidate_it(tmp_path):
+    from pytest_difftest.storage.local import LocalStorage
+
+    storage = LocalStorage(tmp_path.as_uri())
+    source = tmp_path / "source.db"
+    source.write_bytes(b"first")
+    cached = tmp_path / "copy.db"
+    assert storage.download(source.name, cached)
+    # Opening an SQLite database can update file metadata on macOS.
+    os.utime(cached, (1, 1))
+    assert not storage.download(source.name, cached)
+    cached.write_bytes(b"other")
+    os.utime(cached, (1, 1))
+    assert storage.download(source.name, cached)
+    assert cached.read_bytes() == b"first"
+    times = source.stat()
+    source.write_bytes(b"third")
+    os.utime(source, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert storage.download(source.name, cached)
+    assert cached.read_bytes() == b"third"
+
+
 def test_file_url_decodes_spaces_and_handles_relative_paths(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     src = _snapshot(tmp_path / "dir with spaces" / "job shard", "one")
