@@ -85,9 +85,11 @@ test modules outside the requested scope because they can export fixtures or hel
 Unsupported Python syntax falls back to a file hash. Editing such a file triggers a full run.
 Edits to watched inputs or Python code during baseline generation invalidate the snapshot.
 
-The first test to import a module can compute values that later tests reuse. In this case
-the plugin treats the blocks executed by that first test as shared. Edits to functions
-decorated with `cache`, `lru_cache` or `cached_property` also run the requested scope.
+The first test to import a module or populate a cache can compute values that later
+tests reuse. On Python 3.12+, the plugin tracks calls made by the standard library's
+`cache`, `lru_cache` and `cached_property` functions, including calls to other modules.
+For unmonitored cache misses and lazy imports it treats all blocks executed by that
+test as shared. Editing a shared block runs the requested scope.
 Changing the pytest configuration file, ini overrides or options added by initial
 conftests invalidates selection. The same applies to warning filters, `--runxfail`,
 doctest collection and import mode. Include extra data used to generate tests in `diff_watch`.

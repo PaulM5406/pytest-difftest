@@ -108,6 +108,14 @@ def process_coverage_data(
     scope_paths: list[str],
     cache: FingerprintCache | None = None,
 ) -> list[Fingerprint]: ...
+def process_coverage_with_shared(
+    coverage_data: dict[str, list[int]],
+    project_root: str,
+    test_file: str,
+    verbose: bool,
+    cache: FingerprintCache | None = None,
+    tracked: dict[str, set[int]] | None = None,
+) -> tuple[list[Fingerprint], bool]: ...
 def save_baseline(
     db_path: str,
     project_root: str,

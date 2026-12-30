@@ -17,7 +17,8 @@ mod types;
 
 pub use database::{ImportResult, PytestDiffDatabase};
 pub use fingerprint::{
-    calculate_fingerprint, detect_changes, process_coverage_data, save_baseline, shared_checksums,
+    calculate_fingerprint, detect_changes, process_coverage_data, process_coverage_with_shared,
+    save_baseline, shared_checksums,
 };
 pub use fingerprint_cache::FingerprintCache;
 pub use parser::parse_module;
@@ -42,6 +43,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(save_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(shared_checksums, m)?)?;
     m.add_function(wrap_pyfunction!(process_coverage_data, m)?)?;
+    m.add_function(wrap_pyfunction!(process_coverage_with_shared, m)?)?;
 
     // Module metadata
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

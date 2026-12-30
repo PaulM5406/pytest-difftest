@@ -9,8 +9,9 @@
 use anyhow::{Context, Result};
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
@@ -637,31 +638,26 @@ pub fn process_coverage_data(
     scope_paths: Vec<String>,
     cache: Option<&crate::fingerprint_cache::FingerprintCache>,
 ) -> PyResult<Vec<Fingerprint>> {
-    let fingerprints = process_coverage_data_internal(
-        coverage_data,
-        project_root,
-        test_file,
-        verbose,
-        scope_paths,
-        cache,
-    )
-    .map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to process coverage data: {}", e))
-    })?;
-
+    let _ = scope_paths;
+    let (fingerprints, _) =
+        process_coverage_with_shared(coverage_data, project_root, test_file, verbose, cache, None);
     Ok(fingerprints)
 }
 
-fn process_coverage_data_internal(
+/// Flag a cache miss whose callees were not captured by runtime monitoring.
+#[pyfunction]
+#[pyo3(signature = (coverage_data, project_root, test_file, verbose, cache=None, tracked=None))]
+pub fn process_coverage_with_shared(
     mut coverage_data: HashMap<String, Vec<usize>>,
     project_root: &str,
     test_file: &str,
     verbose: bool,
-    _scope_paths: Vec<String>,
     cache: Option<&crate::fingerprint_cache::FingerprintCache>,
-) -> Result<Vec<Fingerprint>> {
+    tracked: Option<HashMap<String, HashSet<usize>>>,
+) -> (Vec<Fingerprint>, bool) {
     let project_root_path = Path::new(project_root);
     let test_file_path = Path::new(test_file);
+    let shared = AtomicBool::new(false);
 
     // A cold parse benefits from wide parallelism. Once the cache is warm,
     // cap the fan-out on large pools without limiting work stealing on
@@ -676,7 +672,8 @@ fn process_coverage_data_internal(
     let process = |(filename, executed_lines): (&String, &mut Vec<usize>)| {
         let filepath = Path::new(filename);
 
-        if !should_process_file(filepath, project_root_path, test_file_path) {
+        let relative = filepath.strip_prefix(project_root_path).ok()?;
+        if filepath.extension().and_then(|s| s.to_str()) != Some("py") {
             return None;
         }
 
@@ -699,7 +696,16 @@ fn process_coverage_data_internal(
         let Some(blocks) = &fp.blocks else {
             return Some((*fp).clone());
         };
-        let checksums = covered_checksums(blocks, executed_lines);
+        let monitored = tracked.as_ref().and_then(|seen| seen.get(filename));
+        let (checksums, cached) = covered_checksums(blocks, executed_lines, monitored);
+        if cached {
+            shared.store(true, Ordering::Relaxed);
+        }
+        // Support files can contain caches. Edits to those files already
+        // trigger a full run, so they do not need a per-test database link.
+        if filepath != test_file_path && is_test_support(relative) {
+            return None;
+        }
         if checksums.is_empty() {
             if verbose {
                 eprintln!("[DEBUG] {}: No blocks executed (skipping)", filename);
@@ -724,49 +730,45 @@ fn process_coverage_data_internal(
             blocks: None, // Don't need to store full blocks in DB
         })
     };
-    if workers == 1 || coverage_data.len() < 2 || (warm && coverage_data.len() < 8) {
-        return Ok(coverage_data.iter_mut().filter_map(process).collect());
-    }
-    Ok(coverage_data
-        .iter_mut()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .with_min_len(chunk_size)
-        .filter_map(process)
-        .collect())
-}
-
-/// Check if a file should be processed based on filtering rules
-fn should_process_file(filepath: &Path, project_root: &Path, test_file: &Path) -> bool {
-    // Must be a .py file
-    if filepath.extension().and_then(|s| s.to_str()) != Some("py") {
-        return false;
-    }
-
-    // A worktree under e.g. /tmp/tests/project is still a normal project.
-    let Ok(relative) = filepath.strip_prefix(project_root) else {
-        return false;
-    };
-    // Coverage is active only during the test protocol. Executed lines in
-    // other test modules belong to this test too (e.g. imported fixtures).
-    // Edits to conftest and non-test support files already force a full run.
-    filepath == test_file || !is_test_support(relative)
+    let fingerprints =
+        if workers == 1 || coverage_data.len() < 2 || (warm && coverage_data.len() < 8) {
+            coverage_data.iter_mut().filter_map(process).collect()
+        } else {
+            coverage_data
+                .iter_mut()
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .with_min_len(chunk_size)
+                .filter_map(process)
+                .collect()
+        };
+    (fingerprints, shared.into_inner())
 }
 
 /// Check the first executed line at or after each body instead of scanning
 /// every line in every block. Decorators and signatures run at import time.
-fn covered_checksums(blocks: &[Block], executed_lines: &mut [usize]) -> Vec<i32> {
+fn covered_checksums(
+    blocks: &[Block],
+    executed_lines: &mut [usize],
+    monitored: Option<&HashSet<usize>>,
+) -> (Vec<i32>, bool) {
     executed_lines.sort_unstable();
-    blocks
+    let mut cached = false;
+    let checksums = blocks
         .iter()
         .filter_map(|block| {
             let i = executed_lines.partition_point(|&line| line < block.body_start_line);
             executed_lines
                 .get(i)
                 .filter(|&&line| line <= block.end_line)
-                .map(|_| block.checksum)
+                .map(|_| {
+                    cached |=
+                        block.cached && !monitored.is_some_and(|s| s.contains(&block.start_line));
+                    block.checksum
+                })
         })
-        .collect()
+        .collect();
+    (checksums, cached)
 }
 
 #[cfg(test)]
@@ -817,9 +819,11 @@ mod tests {
             name: "get_active_announcements".to_string(),
             block_type: "function".to_string(),
             body_start_line: 3,
+            cached: true,
         }];
         // Only the def line (2) was executed (import-time registration)
-        let result = covered_checksums(&blocks, &mut [2]);
+        let (result, shared) = covered_checksums(&blocks, &mut [2], None);
+        assert!(!shared);
         assert!(
             result.is_empty(),
             "Function with only def line covered should NOT be considered executed"
@@ -836,9 +840,13 @@ mod tests {
             name: "get_active_announcements".to_string(),
             block_type: "function".to_string(),
             body_start_line: 3,
+            cached: true,
         }];
         // Body line 3 was executed (function was actually called)
-        let result = covered_checksums(&blocks, &mut [2, 3]);
+        let (result, shared) = covered_checksums(&blocks, &mut [2, 3], None);
+        assert!(shared);
+        let (_, observed) = covered_checksums(&blocks, &mut [3], Some(&HashSet::from([2])));
+        assert!(!observed);
         assert_eq!(
             result.len(),
             1,
@@ -858,8 +866,9 @@ mod tests {
             name: "decorated_func".to_string(),
             block_type: "function".to_string(),
             body_start_line: 3,
+            cached: false,
         }];
-        let result = covered_checksums(&blocks, &mut [1, 2]);
+        let (result, _) = covered_checksums(&blocks, &mut [1, 2], None);
         assert!(
             result.is_empty(),
             "Decorator + def line coverage should not count as executed"
@@ -877,16 +886,18 @@ mod tests {
             name: "MyClass".to_string(),
             block_type: "class".to_string(),
             body_start_line: 2, // class def line
+            cached: false,
         }];
         // Only decorator line covered → not executed
-        let result = covered_checksums(&blocks, &mut [1]);
+        let (result, _) = covered_checksums(&blocks, &mut [1], None);
         assert!(
             result.is_empty(),
             "Decorated class with only decorator covered should NOT be executed"
         );
 
         // Class def line covered → executed
-        let result = covered_checksums(&blocks, &mut [1, 2]);
+        let (result, shared) = covered_checksums(&blocks, &mut [1, 2], None);
+        assert!(!shared);
         assert_eq!(
             result.len(),
             1,

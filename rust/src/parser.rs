@@ -91,11 +91,7 @@ impl<'a> ImportCode<'a> {
                 self.functions.entry(name.as_str()).or_default().push(text);
                 // A cache hit bypasses the function body. Only the first
                 // consumer sees coverage for this computation and its helpers.
-                if decorators.iter().any(|decorator| {
-                    source[decorator.range()]
-                        .split(|c: char| c != '_' && !c.is_alphanumeric())
-                        .any(|token| matches!(token, "cache" | "lru_cache" | "cached_property"))
-                }) {
+                if has_cache_decorator(source, decorators) {
                     self.references.push(name.as_str());
                 }
                 // An import-time Order() calls its constructors implicitly.
@@ -122,6 +118,14 @@ impl<'a> ImportCode<'a> {
         }
         self.hash.finalize() as i32
     }
+}
+
+fn has_cache_decorator(source: &str, decorators: &[ast::Expr]) -> bool {
+    decorators.iter().any(|decorator| {
+        source[decorator.range()]
+            .split(|c: char| c != '_' && !c.is_alphanumeric())
+            .any(|token| matches!(token, "cache" | "lru_cache" | "cached_property"))
+    })
 }
 
 fn definition_start(stmt: &ast::Stmt, decorators: &[ast::Expr]) -> TextSize {
@@ -158,6 +162,7 @@ pub(crate) fn parse_module_internal(source: &str) -> Result<Vec<Block>> {
         name: "<module>".to_string(),
         block_type: "module".to_string(),
         body_start_line: 1,
+        cached: false,
     });
 
     // Extract blocks from AST
@@ -214,6 +219,7 @@ fn extract_callable_block(
         name: name.to_string(),
         block_type: block_type.to_string(),
         body_start_line,
+        cached: has_cache_decorator(source, decorator_list),
     });
 
     // Extract nested blocks
@@ -273,6 +279,7 @@ fn extract_block_from_statement(
                 name: class_def.name.to_string(),
                 block_type: "class".to_string(),
                 body_start_line: def_line,
+                cached: false,
             });
 
             let first_member = blocks.len();

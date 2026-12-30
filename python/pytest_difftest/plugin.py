@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from pytest_difftest._collection import CollectionTracker
+from pytest_difftest._collection import CacheTracker, CollectionTracker
 from pytest_difftest._config import (
     check_scope_mismatch,
     get_config_value,
@@ -37,7 +37,7 @@ from pytest_difftest._watch import selection_digest
 from pytest_difftest._xdist import is_xdist_worker
 
 # Rebuild snapshots created with older fingerprint and completeness rules.
-BASELINE_FORMAT = "3"
+BASELINE_FORMAT = "4"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
 
 logger = logging.getLogger("pytest_difftest")
@@ -123,6 +123,7 @@ class PytestDiffPlugin:
         self._shared_calls: dict[str, set[tuple[int, str]]] = {}
         self._shared_blocks: dict[str, set[int]] = {}
         self._loaded_files: set[str] = set()
+        self._cache_tracker = CacheTracker(config.rootpath)
         self._tracking_fixture = False
         self._test_file = ""
         self._started = 0.0
@@ -434,6 +435,8 @@ class PytestDiffPlugin:
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self._finish_tracking()
         if self.cov is not None:
+            if self._cache_tracker.start():
+                self.config.add_cleanup(lambda: self._cache_tracker.stop())
             self._loaded_files = {
                 name
                 for module in list(sys.modules.values())
@@ -477,6 +480,7 @@ class PytestDiffPlugin:
         """Measure setup, the test body and teardown as one execution."""
         if self.cov is not None:
             self._test_file = str(item.path)
+            self._cache_tracker.observed.clear()
             self._started = time.monotonic()
             self.cov.start()
 
@@ -491,8 +495,8 @@ class PytestDiffPlugin:
             return
         self.cov.stop()
         try:
-            if report.nodeid not in self._failed:
-                self._record_test(report.nodeid)
+            # Even a failed test can warm a cache used by the next test.
+            self._record_test(report.nodeid)
         finally:
             self.cov.erase()
             self._test_file = ""
@@ -508,24 +512,26 @@ class PytestDiffPlugin:
             for filename in data.measured_files()
             if filename.endswith(".py") and (lines := data.lines(filename))
         }
-        fingerprints = _core.process_coverage_data(
+        fingerprints, untracked_cache = _core.process_coverage_with_shared(
             coverage_map,
             root,
             self._test_file,
             self.verbose,
-            self.scope_paths,
             self.fp_cache,
+            self._cache_tracker.observed,
         )
         if not fingerprints and self._test_file.endswith(".py"):
             # A skip in setup may not execute any lines from the test module.
             fingerprints = [_core.calculate_fingerprint(self._test_file, root)]
         if fingerprints:
-            if not self._loaded_files.issuperset(coverage_map):
-                # Only the first consumer executes a lazy module initializer.
-                # Line coverage cannot separate its callees from the rest of
-                # that test. Treat these blocks as shared, once per new import.
+            if untracked_cache or not self._loaded_files.issuperset(coverage_map):
+                # Only the first consumer executes a lazy initializer or a
+                # cached body. Line coverage cannot separate its callees
+                # from the other blocks executed by that test.
                 self._loaded_files.update(coverage_map)
                 self._merge_blocks({fp.filename: set(fp.checksums) for fp in fingerprints})
+            if nodeid in self._failed:
+                return
             self.test_execution_batch.append((nodeid, fingerprints, duration, False))
             if len(self.test_execution_batch) >= self.batch_size:
                 self._flush_test_batch()
@@ -613,6 +619,8 @@ class PytestDiffPlugin:
             return
         try:
             self._finish_tracking()
+            self._cache_tracker.stop()
+            self._merge_calls(self._cache_tracker.calls())
             if self.is_worker:
                 self._flush_test_batch()
                 output = getattr(self.config, "workeroutput")

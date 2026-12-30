@@ -39,6 +39,10 @@ pub struct Block {
     /// time, so we only check body lines to determine if a function was actually called.
     #[pyo3(get)]
     pub body_start_line: usize,
+
+    /// Only a cache miss runs the body and its dependencies.
+    #[serde(default)]
+    pub(crate) cached: bool,
 }
 
 #[pymethods]
@@ -60,6 +64,7 @@ impl Block {
             name,
             block_type,
             body_start_line: body_start_line.unwrap_or(start_line),
+            cached: false,
         }
     }
 
