@@ -90,6 +90,11 @@ jobs:
           assert __version__ == _core.__version__
           PY
       - run: .venv/bin/python -m pytest
+      - name: Test early selection with pytest 7 and coverage 7.0
+        if: matrix.python-version == '3.9'
+        run: |
+          uv pip install "pytest==7.0.0" "coverage==7.0.0" "pytest-xdist==3.1.0"
+          .venv/bin/python -m pytest -q python/tests/test_run.py
 
   xdist-tests:
     name: "xdist compatibility"

@@ -18,10 +18,6 @@ from pytest_difftest.plugin import BASELINE_FORMAT, PYTHON_VERSION
 logger = logging.getLogger("pytest_difftest")
 
 
-class _NoImpact(Exception):
-    """Unwind pytest's initialization and capture hooks before printing the result."""
-
-
 def _unaffected(config: pytest.Config, args: list[str]) -> int:
     options = getattr(config, "known_args_namespace")
     request = request_digest(config, args)
@@ -61,29 +57,40 @@ def _unaffected(config: pytest.Config, args: list[str]) -> int:
 
 
 class _Preflight:
+    count = 0
+    invalid_mode = False
+
     @pytest.hookimpl(tryfirst=True)
     def pytest_load_initial_conftests(self, early_config: pytest.Config, args: list[str]) -> None:
         options = getattr(early_config, "known_args_namespace")
         if not getattr(options, "diff", False):
             return
-        if options.diff_baseline or options.diff_force or options.diff_upload:
+        self.invalid_mode = options.diff_baseline or options.diff_force or options.diff_upload
+        if not self.invalid_mode:
+            try:
+                self.count = _unaffected(early_config, args)
+            except Exception as exc:
+                # Normal pytest selection owns diagnostics for failed downloads
+                # and mismatched commit pins.
+                logger.debug("Early selection unavailable: %s", exc)
+                return
+        if self.invalid_mode or self.count:
+            # Finish parsing normally. Raising here trips pytest 7's hook wrapper.
+            # Neither exit path needs to parse options defined by the conftest.
+            options.noconftest = True
+            args[:] = ["--noconftest"]
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_cmdline_main(self) -> int | None:
+        if self.invalid_mode:
             raise pytest.UsageError("pytest-difftest run cannot build or upload a baseline")
-        try:
-            count = _unaffected(early_config, args)
-        except Exception as exc:
-            # Normal pytest selection owns diagnostics and exit codes, including
-            # remote download errors and mismatched commit pins.
-            logger.debug("Early selection unavailable: %s", exc)
-            return
-        if count:
-            raise _NoImpact(count)
+        if not self.count:
+            return None
+        print(f"pytest-difftest: No affected tests ({self.count} recorded). Skipped collection.")
+        return 0
 
 
 def run(args: list[str]) -> int:
     if args[:1] == ["--"]:
         args = args[1:]
-    try:
-        return int(pytest.main(["--diff", *args], plugins=[_Preflight()]))
-    except _NoImpact as result:
-        print(f"pytest-difftest: No affected tests ({result} recorded). Skipped collection.")
-        return 0
+    return int(pytest.main(["--diff", *args], plugins=[_Preflight()]))

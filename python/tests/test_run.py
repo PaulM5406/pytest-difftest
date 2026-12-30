@@ -71,6 +71,15 @@ def test_repeat_stops_before_conftest_and_changed_code_runs(project, workers):
     assert "test_amount" in output and "1 failed" in output
 
 
+def test_unchanged_run_handles_strict_warnings_and_conftest_options(project, monkeypatch):
+    monkeypatch.setenv("PYTHONWARNINGS", "error")
+    invoke(project, "--amount=3", baseline=True)
+    output = invoke(project, "--amount=3", skipped=True)
+    assert "PluggyTeardownRaisedWarning" not in output
+    invoke(project, "--diff-force", status=pytest.ExitCode.USAGE_ERROR)
+    invoke(project, "--amount=4", status=1)
+
+
 def test_without_reference_or_after_failure_runs_real_tests(project):
     invoke(project)
     (project / "test_new.py").write_text("def test_new(): assert False")

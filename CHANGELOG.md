@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Return the correct exit code on pytest 7 when warnings are treated as errors during early selection.
 - Keep failed, unrecorded and unfinished tests eligible after partial or interrupted runs. Reject setup previews during baseline generation.
 - Track cross-module fixtures, collection calls, cached helpers and imports more precisely.
 - Fall back to the full scope when source files disappear from the scan, imports can fail or collection settings change.
