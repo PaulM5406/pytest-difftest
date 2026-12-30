@@ -492,6 +492,12 @@ fn check_file_changed_with_baseline(
 /// A test module outside the collection scope can still export helpers,
 /// fixtures or constants to a selected test. Fingerprint all project files.
 fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
+    scan_python_files(root, false)
+}
+
+/// Before conftest loading we must defer to pytest whenever it might discover
+/// files outside the normal fingerprint index, including default text doctests.
+fn scan_python_files(root: &str, preflight: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
 
     // Convert root to absolute path
@@ -507,7 +513,17 @@ fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
             }
             // Skip hidden directories and common non-source directories
             let name = e.file_name().to_string_lossy();
-            if name.starts_with('.') || name == "__pycache__" || name == "node_modules" {
+            if (name.starts_with('.') || name == "node_modules")
+                && (!preflight || e.file_type().is_dir())
+            {
+                return false;
+            }
+            if preflight {
+                // Include untracked Python files inside __pycache__ and visible
+                // virtual environments. An extra source forces normal collection.
+                return true;
+            }
+            if name == "__pycache__" {
                 return false;
             }
             // Skip Python virtual environments (identified by pyvenv.cfg marker)
@@ -520,8 +536,21 @@ fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
         let entry = entry?;
         let path = entry.path();
 
-        // Only include .py files
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("py") {
+        let kind = entry.file_type();
+        if preflight {
+            if kind.is_symlink() && !path.is_file() {
+                anyhow::bail!("Cannot rule out tests under a directory symlink");
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.starts_with("test") && name.ends_with(".txt") {
+                anyhow::bail!("A text doctest requires collection");
+            }
+        }
+        // WalkDir already has file types for ordinary files. Only symlinks
+        // need a second stat to determine whether the target is a file.
+        if path.extension().and_then(|s| s.to_str()) == Some("py")
+            && (kind.is_file() || (kind.is_symlink() && path.is_file()))
+        {
             // Store absolute path
             let abs_path = if path.is_absolute() {
                 path.to_path_buf()
@@ -534,6 +563,27 @@ fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
     }
 
     Ok(files)
+}
+
+/// Compare bytes, including comments and encoding declarations. Even a change
+/// that preserves AST checksums can make a module fail at import time.
+#[pyfunction]
+pub fn sources_unchanged(root: &str, hashes: HashMap<String, String>) -> bool {
+    let Ok(files) = scan_python_files(root, true) else {
+        return false;
+    };
+    if files.is_empty() || files.len() != hashes.len() {
+        return false;
+    }
+    files.par_iter().all(|path| {
+        let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        let Some(expected) = hashes.get(name) else {
+            return false;
+        };
+        std::fs::read(path).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == expected)
+    })
 }
 
 /// Find which OLD checksums were removed/modified (these indicate blocks that changed)
@@ -903,6 +953,29 @@ mod tests {
             1,
             "Class with def line covered should be considered executed"
         );
+    }
+
+    #[test]
+    fn preflight_requires_the_same_paths_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("test_ok.py");
+        let code = b"def test_ok(): pass";
+        std::fs::write(&path, code).unwrap();
+        let hashes = HashMap::from([("test_ok.py".to_string(), blake3::hash(code).to_string())]);
+        let unchanged = || sources_unchanged(root.to_str().unwrap(), hashes.clone());
+        assert!(unchanged());
+
+        std::fs::write(&path, b"# coding: invalid\ndef test_ok(): pass").unwrap();
+        assert!(!unchanged());
+        std::fs::write(&path, code).unwrap();
+        let moved = root.join("test_moved.py");
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(!unchanged());
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(unchanged());
+        std::fs::write(root.join("test_notes.txt"), ">>> 1 + 1\n3").unwrap();
+        assert!(!unchanged());
     }
 
     #[test]

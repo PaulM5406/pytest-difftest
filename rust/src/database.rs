@@ -995,6 +995,8 @@ impl PytestDiffDatabase {
             if source_has_metadata {
                 Self::merge_metadata(conn)?;
             }
+            // A shard's invocation cannot describe the aggregate collection.
+            conn.execute("DELETE FROM metadata WHERE dataid = 'baseline_request'", [])?;
             // Keep an explicit empty revision for mixed or unversioned inputs.
             // A later merge must not assign a revision to the entire aggregate.
             conn.execute(

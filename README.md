@@ -45,6 +45,35 @@ pytest --diff-baseline
 pytest --diff-baseline --diff-force
 ```
 
+### Fast repeat runs
+
+Use `pytest-difftest run` for local work when importing the project's conftests is expensive.
+Pass the same pytest options and paths used to create the reference.
+
+```bash
+pytest --diff-baseline --diff-force -q tests/unit
+pytest-difftest run -q tests/unit
+```
+
+The command starts pytest and its installed plugins. It can stop before importing
+conftests, starting workers or collecting tests. It prints `Skipped collection` and
+returns **0** only for a verified empty selection. Otherwise it continues with
+`pytest --diff` in the same process and preserves pytest's exit status, including
+**5** if pytest collects no tests. Plain `pytest --diff` keeps its usual behavior.
+
+The shortcut requires a complete, unmerged reference from the same Python and pytest
+versions, matching arguments, plugins, configuration, watched inputs and byte-identical
+Python sources. Any Python edit goes through normal selection. The shortcut also
+defers to pytest for custom file collectors, explicit node IDs, text doctests,
+directory symlinks, JUnit output and other unsupported requests. Remote references
+use the same `--diff-remote` and `--diff-expected-commit` options. The early check
+reads the downloaded copy without replacing the local database.
+
+By default, options registered by a conftest disable the shortcut. Set
+`diff_static_options = true` only if their defaults are constant. If a conftest
+reads environment variables, performs required checks or generates tests from
+external data, run pytest directly. List extra file inputs in `diff_watch`.
+
 ## How It Works
 
 1. **Baseline** (`--diff-baseline`) - Runs tests with coverage, builds a dependency graph mapping tests to code blocks. Stored in `.pytest_cache/pytest-difftest/pytest_difftest.db`. Subsequent runs are incremental.

@@ -20,25 +20,28 @@ import pytest
 from pytest_difftest._collection import CacheTracker, CollectionTracker
 from pytest_difftest._config import (
     check_scope_mismatch,
+    database_path,
     get_config_value,
     get_rootdir,
     get_scope_paths,
     get_workerinput,
     relative_scope_paths,
+    remote_location,
 )
 from pytest_difftest._git import clean_revision, get_git_commit_sha
 from pytest_difftest._storage_ops import (
     check_expected_commit,
     download_and_import_baseline,
-    parse_remote_url,
     upload_baseline,
 )
-from pytest_difftest._watch import selection_digest
+from pytest_difftest._watch import request_digest, selection_digest, static_collection
 from pytest_difftest._xdist import is_xdist_worker
 
 # Rebuild snapshots created with older fingerprint and completeness rules.
 BASELINE_FORMAT = "5"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
+_REQUEST = pytest.StashKey[tuple[str, tuple[str, ...]]]()
+PYTHON_VERSION = ".".join(map(str, sys.version_info[:3]))
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -90,24 +93,17 @@ class PytestDiffPlugin:
             )
 
         # Remote storage configuration
-        self.remote_url: str | None = (
-            config.getoption("--diff-remote", None) or config.getini("diff_remote_url") or None
+        self.remote_url, self.remote_key = remote_location(
+            config, config.getoption("--diff-remote")
         )
-        self.remote_key: str = config.getini("diff_remote_key") or "baseline.db"
-
         self.expected_commit = config.getoption("--diff-expected-commit")
-        if self.remote_url and self.remote_url.endswith("/"):
-            raise pytest.UsageError("--diff-remote requires a single file URL")
-        if self.remote_url and self.remote_key == "baseline.db":
-            self.remote_url, self.remote_key = parse_remote_url(self.remote_url)
         if self.upload and not (self.baseline and self.remote_url):
             raise pytest.UsageError("--diff-upload requires --diff-baseline and a remote URL")
         self.storage: Any = None
 
         # Initialize components - store database in pytest cache folder
-        cache_dir = get_rootdir(config) / ".pytest_cache" / "pytest-difftest"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path: Path = cache_dir / "pytest_difftest.db"
+        self.db_path = database_path(config)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db: _core.PytestDiffDatabase | None = None
         self.cov: Any = None
         self.fp_cache: _core.FingerprintCache | None = (
@@ -130,9 +126,7 @@ class PytestDiffPlugin:
         self._watch_digest = ""
 
         # Get Python version for environment tracking
-        self.python_version: str = (
-            f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        )
+        self.python_version = PYTHON_VERSION
 
         # Batch writing for test executions
         self.test_execution_batch: list[tuple[str, list[Any], float, bool]] = []
@@ -550,7 +544,7 @@ class PytestDiffPlugin:
         self._merge_blocks(output["difftest_shared_blocks"])
         self._tracking_incomplete |= output["difftest_incomplete"]
 
-    def _save_baseline(self, scheduled: int) -> None:
+    def _save_baseline(self, scheduled: int, exitstatus: int) -> None:
         assert self.db is not None
         start = time.monotonic()
         root = str(get_rootdir(self.config))
@@ -596,6 +590,20 @@ class PytestDiffPlugin:
         }
         for key, value in metadata.items():
             self.db.set_metadata(key, json.dumps(value))
+        # A partial, failed or non-Python collection still needs real collection
+        # on the next run. Do not authorize an early exit for it.
+        request, watched = self.config.stash.get(_REQUEST, ("", ()))
+        if (
+            not request
+            or exitstatus == pytest.ExitCode.TESTS_FAILED
+            or not valid
+            or valid != self._collected
+            or partial
+            or self._failed
+            or not static_collection(self.config, watched)
+        ):
+            request = ""
+        self.db.set_metadata("baseline_request", request)
         self.db.set_metadata("watch_digest", self._watch_digest)
         revision = clean_revision(root, self._baseline_commit)
         if self._baseline_commit and not revision:
@@ -648,7 +656,7 @@ class PytestDiffPlugin:
                         "Shared calls could not be tracked. Retry without profiling."
                     )
                 self._flush_test_batch()
-                self._save_baseline(session.testscollected)
+                self._save_baseline(session.testscollected, exitstatus)
             self.db.close()
             if save and self.upload and exitstatus != pytest.ExitCode.TESTS_FAILED:
                 self.storage = upload_baseline(
@@ -664,10 +672,14 @@ class PytestDiffPlugin:
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
+def pytest_load_initial_conftests(early_config: pytest.Config, args: list[str]) -> None:
     """Observe import-time calls before conftests and test modules are loaded."""
     options = getattr(early_config, "known_args_namespace")
     if getattr(options, "diff_baseline", False) and not options.collectonly:
+        early_config.stash[_REQUEST] = (
+            request_digest(early_config, args),
+            tuple(early_config.getini("diff_watch")),
+        )
         tracker = CollectionTracker(early_config.rootpath)
         if tracker.start():
             early_config.stash[_COLLECTION] = tracker
@@ -750,6 +762,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type="linelist",
         default=[],
         help="Project-relative file globs whose changes require the full test scope",
+    )
+
+    parser.addini(
+        "diff_static_options",
+        type="bool",
+        default=False,
+        help="Allow early exit when options defined by conftest have static defaults",
     )
 
     # Register ini options for pyproject.toml configuration

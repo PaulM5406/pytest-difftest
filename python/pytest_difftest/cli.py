@@ -155,11 +155,19 @@ def inspect_database(db_path: str, test: str | None, file: str | None) -> int:
 
 def main() -> int:
     """Main entry point for pytest-difftest CLI."""
+    if sys.argv[1:2] == ["run"]:
+        from pytest_difftest._run import run
+
+        return run(sys.argv[2:])
+
     parser = argparse.ArgumentParser(
         prog="pytest-difftest",
         description="pytest-difftest command line tools",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    subparsers.add_parser(
+        "run", help="Run pytest --diff [pytest args], skipping startup for an empty selection"
+    )
 
     # merge command
     merge_parser = subparsers.add_parser(

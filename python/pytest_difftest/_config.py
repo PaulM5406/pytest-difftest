@@ -34,6 +34,25 @@ def get_workerinput(config: pytest.Config) -> dict[str, Any]:
     return getattr(config, "workerinput", {})
 
 
+def database_path(config: pytest.Config) -> Path:
+    return config.rootpath / ".pytest_cache" / "pytest-difftest" / "pytest_difftest.db"
+
+
+def remote_location(config: pytest.Config, url: str | None) -> tuple[str | None, str]:
+    """Resolve the same remote before and after pytest loads conftests."""
+    import pytest
+
+    from pytest_difftest._storage_ops import parse_remote_url
+
+    url = url or config.getini("diff_remote_url") or None
+    key = config.getini("diff_remote_key") or "baseline.db"
+    if url and url.endswith("/"):
+        raise pytest.UsageError("--diff-remote requires a single file URL")
+    if url and key == "baseline.db":
+        return parse_remote_url(url)
+    return url, key
+
+
 def get_config_value(config: pytest.Config, cli_name: str, ini_name: str, default: int) -> int:
     """Get config value from CLI option or ini file, with fallback to default.
 

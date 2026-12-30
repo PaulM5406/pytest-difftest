@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +28,102 @@ _EXECUTION_OPTIONS = {
     "strict_config",
     "strict_markers",
 }
+
+
+def _tracked_paths(config: pytest.Config, root: Path) -> bool:
+    """Only approve requests for paths the Rust source scan can see."""
+    if not {".*", "node_modules"}.issubset(config.getini("norecursedirs")):
+        return False
+    options = getattr(config, "known_args_namespace")
+    for arg in options.file_or_dir or config.getini("testpaths"):
+        path = config.invocation_params.dir / arg
+        parts = path.resolve(strict=True).relative_to(root).parts
+        if any(part.startswith(".") or part == "node_modules" for part in parts):
+            return False
+        if path.is_file() and path.suffix != ".py":
+            return False
+    return True
+
+
+def static_collection(config: pytest.Config, watched: tuple[str, ...]) -> bool:
+    """Exclude collection inputs that are unavailable until after conftest imports."""
+    if watched != tuple(config.getini("diff_watch")):
+        return False
+    initial = vars(getattr(config, "known_args_namespace"))
+    if vars(config.option).keys() - initial.keys() and not config.getini("diff_static_options"):
+        return False
+    return all(
+        getattr(hook.function, "__module__", "") in {"_pytest.python", "_pytest.doctest"}
+        for hook in config.pluginmanager.hook.pytest_collect_file.get_hookimpls()
+    )
+
+
+def request_digest(config: pytest.Config, args: list[str]) -> str:
+    """Identify a repeat invocation using only inputs available before conftest imports."""
+    import pytest
+
+    options = getattr(config, "known_args_namespace")
+    if any(
+        getattr(options, name, False)
+        for name in (
+            "collectonly",
+            "help",
+            "version",
+            "lf",
+            "pyargs",
+            "cacheclear",
+            "cacheshow",
+            "collect_in_virtualenv",
+            "xmlpath",
+            "log_file",
+            "debug",
+            "doctestmodules",
+            "doctestglob",
+            "stepwise",
+        )
+    ):
+        return ""
+    if os.getenv("PYTEST_PLUGINS"):
+        return ""
+    # Keep raw pytest arguments, including ini addopts, PYTEST_ADDOPTS and
+    # options registered later by a project's conftest. Store only their hash.
+    remaining = iter(args)
+    invocation = []
+    for arg in remaining:
+        if arg in {"--diff", "--diff-baseline", "--diff-force", "--diff-upload", "--diff-v"}:
+            continue
+        flag, equals, _ = arg.partition("=")
+        if flag in {"--diff-remote", "--diff-expected-commit"}:
+            if not equals:
+                next(remaining, None)
+            continue
+        if arg == "-p" and (module := next(remaining, "")).startswith("no:"):
+            invocation.extend((arg, module))
+            continue
+        if arg.startswith(("@", "-p")) or arg == "--":
+            return ""
+        invocation.append(arg)
+    try:
+        root = config.rootpath.resolve()
+        if config.getini("log_file") or not _tracked_paths(config, root):
+            return ""
+        ini = config.inipath
+        request = {
+            "args": invocation,
+            "cwd": config.invocation_params.dir.resolve().relative_to(root).as_posix(),
+            "ini": ini.resolve().relative_to(root).as_posix() if ini else None,
+            "ini_hash": hashlib.sha256(ini.read_bytes()).hexdigest() if ini else None,
+            "inputs": watch_digest(root, config.getini("diff_watch")),
+            "warnings": sys.warnoptions,
+            "pytest": pytest.__version__,
+            "plugins": sorted(
+                (dist.project_name, dist.version)
+                for _, dist in config.pluginmanager.list_plugin_distinfo()
+            ),
+        }
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
 
 
 def selection_digest(config: pytest.Config) -> str:
