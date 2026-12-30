@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +36,13 @@ def get_workerinput(config: pytest.Config) -> dict[str, Any]:
 
 
 def database_path(config: pytest.Config) -> Path:
-    return config.rootpath / ".pytest_cache" / "pytest-difftest" / "pytest_difftest.db"
+    """Keep local and downloaded references in the active pytest cache."""
+    try:
+        cache = config.getini("cache_dir")
+    except ValueError:  # -p no:cacheprovider
+        cache = ".pytest_cache"
+    folder = Path(os.path.expandvars(cache)).expanduser()
+    return config.rootpath / folder / "pytest-difftest" / "pytest_difftest.db"
 
 
 def remote_location(config: pytest.Config, url: str | None) -> tuple[str | None, str]:

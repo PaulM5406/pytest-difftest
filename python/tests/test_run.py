@@ -122,6 +122,23 @@ def test_remote_snapshot_in_a_fresh_checkout(project, tmp_path_factory):
     invoke(checkout)
 
 
+def test_remote_and_local_runs_can_use_separate_pytest_caches(project, tmp_path_factory):
+    remote = (tmp_path_factory.mktemp("remote") / "reference.db").as_uri()
+    isolated = ("-o", "cache_dir=.cache-ci")
+    invoke(project, *isolated, "--diff-remote", remote, "--diff-upload", baseline=True)
+    assert not (project / DATABASE).exists()
+    (project / "costs.py").write_text("def total(): return 3\ndef unused(): return 9")
+    invoke(project, baseline=True)
+    personal = (project / DATABASE).read_bytes()
+    invoke(project, *isolated, "--diff-remote", remote, status=5)
+    assert (project / DATABASE).read_bytes() == personal
+    assert not (project / DATABASE).with_name("remote_pytest_difftest.db").exists()
+    invoke(project, skipped=True)
+    (project / "costs.py").write_text("def total(): return 3\ndef unused(): return 7")
+    invoke(project, *isolated, skipped=True)
+    invoke(project, *isolated, "--diff-remote", remote, skipped=True)
+
+
 def test_invalid_arguments_do_not_overwrite_local_snapshot(project, pytester):
     remote = (project / "remote.db").as_uri()
     invoke(project, "--diff-remote", remote, "--diff-upload", baseline=True)

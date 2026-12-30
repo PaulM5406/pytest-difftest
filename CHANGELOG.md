@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - The xdist controller selects tests once. Workers batch coverage writes and report completion to the controller.
 - Baseline uploads and merges validate inputs and publish complete snapshots atomically. Use a single object URL for a remote baseline and a trailing slash for a merge prefix.
 - Coverage processing reuses parsed blocks and matches each dependency fingerprint once.
+- Local baselines and remote downloads follow pytest's `cache_dir` setting. A custom cache can keep CI imports separate from a developer's own baseline.
 
 ### Fixed
 

@@ -84,6 +84,8 @@ With pytest-xdist, the controller computes the file and test selection once and 
 
 Build the reference and run the selection with the same Python version. A missing, interrupted or incompatible baseline runs the requested scope in full. Regenerate references from earlier versions with `pytest --diff-baseline --diff-force`. An empty selection uses pytest's standard exit code 5.
 
+An imported reference replaces the snapshot in the active pytest cache. To keep it separate from your own baseline, pass `-o cache_dir=.pytest_cache/ci` when building and using the CI reference. This also isolates the download cache used by `pytest-difftest run`.
+
 ## Test Selection Behavior
 
 | Scenario | `--diff` | `--diff-baseline` |
