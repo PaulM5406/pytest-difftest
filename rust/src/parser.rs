@@ -89,6 +89,15 @@ impl<'a> ImportCode<'a> {
             } else {
                 let text = &source[stmt.range()];
                 self.functions.entry(name.as_str()).or_default().push(text);
+                // A cache hit bypasses the function body. Only the first
+                // consumer sees coverage for this computation and its helpers.
+                if decorators.iter().any(|decorator| {
+                    source[decorator.range()]
+                        .split(|c: char| c != '_' && !c.is_alphanumeric())
+                        .any(|token| matches!(token, "cache" | "lru_cache" | "cached_property"))
+                }) {
+                    self.references.push(name.as_str());
+                }
                 // An import-time Order() calls its constructors implicitly.
                 if let (Some(class), "__new__" | "__init__" | "__post_init__") =
                     (owner, name.as_str())

@@ -37,7 +37,7 @@ from pytest_difftest._watch import selection_digest
 from pytest_difftest._xdist import is_xdist_worker
 
 # Rebuild snapshots created with older fingerprint and completeness rules.
-BASELINE_FORMAT = "2"
+BASELINE_FORMAT = "3"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
 
 logger = logging.getLogger("pytest_difftest")
@@ -120,6 +120,8 @@ class PytestDiffPlugin:
         self._failed: set[str] = set()
         self._worker_error = False
         self._shared_calls: dict[str, set[tuple[int, str]]] = {}
+        self._shared_blocks: dict[str, set[int]] = {}
+        self._loaded_files: set[str] = set()
         self._tracking_fixture = False
         self._test_file = ""
         self._started = 0.0
@@ -430,6 +432,12 @@ class PytestDiffPlugin:
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self._finish_tracking()
+        if self.cov is not None:
+            self._loaded_files = {
+                name
+                for module in list(sys.modules.values())
+                if isinstance(name := getattr(module, "__file__", None), str)
+            }
 
     def _finish_tracking(self) -> None:
         if _COLLECTION in self.config.stash:
@@ -441,6 +449,10 @@ class PytestDiffPlugin:
     def _merge_calls(self, observed: dict[str, set[tuple[int, str]]]) -> None:
         for path, calls in observed.items():
             self._shared_calls.setdefault(path, set()).update(calls)
+
+    def _merge_blocks(self, observed: dict[str, set[int]]) -> None:
+        for path, sums in observed.items():
+            self._shared_blocks.setdefault(path, set()).update(sums)
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_fixture_setup(self, fixturedef: pytest.FixtureDef) -> Iterator[None]:
@@ -505,6 +517,12 @@ class PytestDiffPlugin:
             # A skip in setup may not execute any lines from the test module.
             fingerprints = [_core.calculate_fingerprint(self._test_file, root)]
         if fingerprints:
+            if not self._loaded_files.issuperset(coverage_map):
+                # Only the first consumer executes a lazy module initializer.
+                # Line coverage cannot separate its callees from the rest of
+                # that test. Treat these blocks as shared, once per new import.
+                self._loaded_files.update(coverage_map)
+                self._merge_blocks({fp.filename: set(fp.checksums) for fp in fingerprints})
             self.test_execution_batch.append((nodeid, fingerprints, duration, False))
             if len(self.test_execution_batch) >= self.batch_size:
                 self._flush_test_batch()
@@ -520,6 +538,7 @@ class PytestDiffPlugin:
         self._saved.update(output["difftest_saved"])
         self._collected.update(output["difftest_collected"])
         self._merge_calls(output["difftest_shared_calls"])
+        self._merge_blocks(output["difftest_shared_blocks"])
 
     def _save_baseline(self, scheduled: int) -> None:
         assert self.db is not None
@@ -545,12 +564,11 @@ class PytestDiffPlugin:
             root, {path: list(calls) for path, calls in self._shared_calls.items()}
         )
         files = {path for path, checksums in observed.items() if not checksums}
-        blocks = {path: sums for path, sums in observed.items() if sums}
+        self._merge_blocks({path: set(sums) for path, sums in observed.items() if sums})
         if reused & valid:
             files.update(json.loads(self.db.get_metadata("baseline_shared_files") or "[]"))
             previous = json.loads(self.db.get_metadata("baseline_shared_blocks") or "{}")
-            for path, sums in previous.items():
-                blocks[path] = sorted(set(blocks.get(path, [])).union(sums))
+            self._merge_blocks(previous)
         partial = self._explicit_paths(self.config, partial_only=True)
         if self.config.getoption("lf", default=False):
             # --lf may prune siblings before pytest_collection_modifyitems.
@@ -558,7 +576,7 @@ class PytestDiffPlugin:
         metadata = {
             "baseline_collected_nodeids": sorted(self._collected),
             "baseline_shared_files": sorted(files),
-            "baseline_shared_blocks": blocks,
+            "baseline_shared_blocks": {k: sorted(v) for k, v in self._shared_blocks.items()},
             "baseline_failed_nodeids": sorted(self._failed),
             "baseline_partial_files": sorted(partial),
             "baseline_scope": relative_scope_paths(self.scope_paths, root),
@@ -591,6 +609,7 @@ class PytestDiffPlugin:
                 output["difftest_saved"] = self._saved
                 output["difftest_collected"] = self._collected
                 output["difftest_shared_calls"] = self._shared_calls
+                output["difftest_shared_blocks"] = self._shared_blocks
                 return
             save = (
                 self.baseline

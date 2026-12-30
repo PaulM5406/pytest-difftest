@@ -62,7 +62,8 @@ Build the reference and run the selection with the same Python version. A missin
 | No changes | Skips all tests | Skips all tests (incremental) |
 | Changed function body | Runs tests depending on changed blocks | Runs affected tests, updates baseline |
 | Deleted Python file, changed source module signature or constant, changed shared test helper | Runs the full requested scope | Runs the full requested scope and updates the baseline |
-| New or modified test module | Runs the module | Refreshes the module |
+| Changed test body | Runs its module and tests using the changed code | Refreshes the affected tests |
+| New test module | Runs the module, or the full scope if old code references its name | Refreshes coverage |
 | New source module | Runs the requested scope, including consumers of optional imports | Rebuilds coverage |
 | Code executed during collection or in shared fixtures | Runs the requested scope when the observed body changes | Refreshes shared dependencies |
 | Failing tests | Always re-selected | Re-run until they pass |
@@ -79,12 +80,19 @@ functions runs the requested scope. If the function cannot be matched to an AST 
 an edit anywhere in that file has the same effect.
 
 Changes to module-level statements, class attributes, signatures, `conftest.py`, or shared
-Python helpers under `test/` and `tests/` also run the requested scope. Unsupported Python
-syntax falls back to a file hash. Editing such a file triggers a full run. Edits to watched
-inputs or Python code during baseline generation invalidate the snapshot.
+Python helpers under `test/` and `tests/` also run the requested scope. The plugin fingerprints
+test modules outside the requested scope because they can export fixtures or helpers.
+Unsupported Python syntax falls back to a file hash. Editing such a file triggers a full run.
+Edits to watched inputs or Python code during baseline generation invalidate the snapshot.
+
+The first test to import a module can compute values that later tests reuse. In this case
+the plugin treats the blocks executed by that first test as shared. Edits to functions
+decorated with `cache`, `lru_cache` or `cached_property` also run the requested scope.
+Changing the pytest configuration file, ini overrides or options added by initial
+conftests invalidates selection. Include extra data used to generate tests in `diff_watch`.
 
 A filtered baseline retains only successful records and reusable tests. Later runs retry
-failed, unrecorded and unfinished tests, including siblings of an explicitly selected node.
+failed, unrecorded and unfinished tests, including siblings omitted by `--lf` or an explicit node ID.
 `--collect-only` leaves the previous reference in place.
 
 Selection is a development aid. Run the full suite before merging. Changes to SQL,

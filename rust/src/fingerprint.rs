@@ -94,7 +94,7 @@ pub(crate) fn calculate_fingerprint_internal(path: &str) -> Result<Fingerprint> 
 /// * `db_path` - Path to the pytest-difftest database
 /// * `project_root` - Root directory of the project
 /// * `verbose` - Whether to print debug information
-/// * `scope_paths` - List of directory paths to limit the scope (e.g., ["tests/unit/"])
+/// * `scope_paths` - Pytest collection scope, retained for API compatibility
 /// * `force` - Force recomputation of all fingerprints, even for unchanged files
 ///
 /// # Returns
@@ -120,7 +120,7 @@ fn save_baseline_internal(
     db_path: &str,
     project_root: &str,
     verbose: bool,
-    scope_paths: Vec<String>,
+    _scope_paths: Vec<String>,
     force: bool,
 ) -> Result<usize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,7 +136,7 @@ fn save_baseline_internal(
     }
 
     let find_start = Instant::now();
-    let python_files = find_python_files(project_root, &scope_paths)?;
+    let python_files = find_python_files(project_root)?;
     if verbose {
         eprintln!(
             "pytest-difftest: Scanning {} Python files... ({:.3}s)",
@@ -307,7 +307,7 @@ fn save_baseline_internal(
 /// # Arguments
 /// * `db_path` - Path to the pytest-difftest database
 /// * `project_root` - Root directory of the project
-/// * `scope_paths` - List of directory paths to limit the scope (e.g., ["tests/unit/"])
+/// * `scope_paths` - Pytest collection scope, retained for API compatibility
 ///
 /// # Returns
 /// * ChangedFiles containing list of modified files and changed blocks
@@ -336,8 +336,7 @@ fn deleted_files(
         }
     }
 
-    // Only check paths missing from the scan. A narrower pytest invocation can
-    // hide existing test files, which must stay in the shared baseline.
+    // Only check paths missing from the scan.
     baselines
         .into_keys()
         .filter(|name| matches!(root.join(name).try_exists(), Ok(false)))
@@ -357,13 +356,13 @@ fn is_test_support(path: &Path) -> bool {
 fn detect_changes_internal(
     db_path: &str,
     project_root: &str,
-    scope_paths: Vec<String>,
+    _scope_paths: Vec<String>,
 ) -> Result<ChangedFiles> {
     // Open database
     let db = PytestDiffDatabase::open(db_path)?;
 
     // Find all Python files in the project
-    let python_files = find_python_files(project_root, &scope_paths)?;
+    let python_files = find_python_files(project_root)?;
 
     // Load ALL baselines in a single query (much faster than N queries)
     let baselines = db.get_all_baseline_fingerprints()?;
@@ -389,9 +388,31 @@ fn detect_changes_internal(
         })
         .collect();
 
+    // Test modules can also satisfy optional imports. Look for consumers only
+    // when a new test module appears, keeping unchanged runs on the fast path.
+    let additions: std::collections::HashSet<&str> = changed_entries
+        .iter()
+        .filter(|(file, change)| !change.full_run && !baselines.contains_key(file))
+        .filter_map(|(file, _)| Path::new(file).file_stem()?.to_str())
+        .collect();
+    let imports_added = !additions.is_empty()
+        && python_files.par_iter().any(|file| {
+            let Some(relative) = file.strip_prefix(project_root).ok().and_then(Path::to_str) else {
+                return true;
+            };
+            if !baselines.contains_key(relative) {
+                return false;
+            }
+            std::fs::read_to_string(file).map_or(true, |source| {
+                source
+                    .split(|c: char| c != '_' && !c.is_alphanumeric())
+                    .any(|word| additions.contains(word))
+            })
+        });
+
     // Separate modified files from changed blocks
     let mut modified = deleted_files(project_root, baselines, &python_files);
-    let mut requires_full_run = !modified.is_empty();
+    let mut requires_full_run = imports_added || !modified.is_empty();
     let mut changed_blocks = HashMap::new();
 
     for (file, change) in changed_entries {
@@ -459,32 +480,21 @@ fn check_file_changed_with_baseline(
 
     // Block zero covers module-level code, including imported values and class
     // attributes evaluated before pytest starts collecting per-test coverage.
+    // Other modules can import these values even from a test module.
     let module_changed = current_checksums.first() != stored_fp.checksums.first();
     Ok(Some(FileChange {
         checksums: changed_checksums,
-        full_run: stored_fp.checksums.is_empty() || (module_changed && !is_test_module(path)),
+        full_run: stored_fp.checksums.is_empty() || module_changed,
     }))
 }
 
-/// Find all Python files in a directory
-///
-/// Scope paths only apply to test files - source files are always included.
-/// This ensures that when running a subset of tests, we still track all source
-/// file dependencies.
-fn find_python_files(root: &str, scope_paths: &[String]) -> Result<Vec<PathBuf>> {
+/// A test module outside the collection scope can still export helpers,
+/// fixtures or constants to a selected test. Fingerprint all project files.
+fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
 
     // Convert root to absolute path
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
-
-    // Convert scope paths to absolute PathBufs for comparison
-    let scope_paths_abs: Vec<PathBuf> = scope_paths
-        .iter()
-        .map(|p| {
-            let path = PathBuf::from(p);
-            std::fs::canonicalize(&path).unwrap_or(path)
-        })
-        .collect();
 
     for entry in WalkDir::new(&root_path)
         .follow_links(false)
@@ -517,16 +527,6 @@ fn find_python_files(root: &str, scope_paths: &[String]) -> Result<Vec<PathBuf>>
             } else {
                 std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
             };
-
-            // Shared helpers and parent conftest.py files can affect any scope.
-            if is_test_module(&abs_path) && !scope_paths_abs.is_empty() {
-                let in_scope = scope_paths_abs
-                    .iter()
-                    .any(|scope| abs_path.starts_with(scope));
-                if !in_scope {
-                    continue; // Skip test files outside scope
-                }
-            }
 
             files.push(abs_path);
         }
@@ -612,7 +612,7 @@ fn match_calls(blocks: &[Block], calls: &[(usize, String)]) -> Option<Vec<i32>> 
 ///
 /// This function does the heavy lifting of coverage processing in Rust with
 /// parallel processing for better performance. It:
-/// 1. Filters files (only .py files in project, excludes other test files)
+/// 1. Filters files (only .py files in project)
 /// 2. Calculates fingerprints for each file (using cache if provided)
 /// 3. Filters blocks to only those that were executed (block-level granularity)
 /// 4. Returns fingerprints with only executed blocks
@@ -620,9 +620,9 @@ fn match_calls(blocks: &[Block], calls: &[(usize, String)]) -> Option<Vec<i32>> 
 /// # Arguments
 /// * `coverage_data` - Map of filename -> list of executed line numbers
 /// * `project_root` - Root directory of the project
-/// * `test_file` - Path to the current test file (to filter out other test files)
+/// * `test_file` - Path to the current test file
 /// * `verbose` - Whether to print debug information
-/// * `scope_paths` - List of directory paths to limit the scope (e.g., ["tests/unit/"])
+/// * `scope_paths` - Pytest collection scope, retained for API compatibility
 /// * `cache` - Optional FingerprintCache to avoid re-parsing files
 ///
 /// # Returns
@@ -657,26 +657,11 @@ fn process_coverage_data_internal(
     project_root: &str,
     test_file: &str,
     verbose: bool,
-    scope_paths: Vec<String>,
+    _scope_paths: Vec<String>,
     cache: Option<&crate::fingerprint_cache::FingerprintCache>,
 ) -> Result<Vec<Fingerprint>> {
     let project_root_path = Path::new(project_root);
     let test_file_path = Path::new(test_file);
-
-    // Convert scope paths to absolute PathBufs for comparison
-    // If scope_paths is empty, use project_root as the default scope
-    let scope_paths_abs: Vec<PathBuf> = if scope_paths.is_empty() {
-        vec![std::fs::canonicalize(project_root_path)
-            .unwrap_or_else(|_| project_root_path.to_path_buf())]
-    } else {
-        scope_paths
-            .iter()
-            .map(|p| {
-                let path = PathBuf::from(p);
-                std::fs::canonicalize(&path).unwrap_or(path)
-            })
-            .collect()
-    };
 
     // Process files in parallel with rayon
     let fingerprints: Vec<Fingerprint> = coverage_data
@@ -685,12 +670,7 @@ fn process_coverage_data_internal(
             let filepath = Path::new(filename);
 
             // 1. File filtering - only include relevant Python files
-            if !should_process_file(
-                filepath,
-                project_root_path,
-                test_file_path,
-                &scope_paths_abs,
-            ) {
+            if !should_process_file(filepath, project_root_path, test_file_path) {
                 return None;
             }
 
@@ -744,12 +724,7 @@ fn process_coverage_data_internal(
 }
 
 /// Check if a file should be processed based on filtering rules
-fn should_process_file(
-    filepath: &Path,
-    project_root: &Path,
-    test_file: &Path,
-    scope_paths: &[PathBuf],
-) -> bool {
+fn should_process_file(filepath: &Path, project_root: &Path, test_file: &Path) -> bool {
     // Must be a .py file
     if filepath.extension().and_then(|s| s.to_str()) != Some("py") {
         return false;
@@ -759,29 +734,10 @@ fn should_process_file(
     let Ok(relative) = filepath.strip_prefix(project_root) else {
         return false;
     };
-    let is_test_file = is_test_module(relative) || is_test_support(relative);
-    let is_current_test_file = filepath == test_file;
-
-    // Scope paths only apply to test files, not source files
-    // Source files that are dependencies should always be tracked
-    if is_test_file {
-        // For test files: only include the current test file being executed
-        // This prevents coverage contamination where test collection
-        // causes all tests to depend on all test files
-        if !is_current_test_file {
-            return false;
-        }
-        // For the current test file, check scope (if running a subset of tests)
-        if !scope_paths.is_empty() {
-            let in_scope = scope_paths.iter().any(|scope| filepath.starts_with(scope));
-            if !in_scope {
-                return false;
-            }
-        }
-    }
-    // Source files are always included (if they're in project root)
-
-    true
+    // Coverage is active only during the test protocol. Executed lines in
+    // other test modules belong to this test too (e.g. imported fixtures).
+    // Edits to conftest and non-test support files already force a full run.
+    filepath == test_file || !is_test_support(relative)
 }
 
 /// Check the first executed line at or after each body instead of scanning
@@ -942,7 +898,7 @@ mod tests {
         std::fs::write(venv_dir.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
         std::fs::write(venv_dir.join("lib").join("site.py"), "pass").unwrap();
 
-        let files = find_python_files(root.to_str().unwrap(), &[]).unwrap();
+        let files = find_python_files(root.to_str().unwrap()).unwrap();
         let filenames: Vec<String> = files
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
