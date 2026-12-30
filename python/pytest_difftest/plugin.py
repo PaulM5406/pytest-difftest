@@ -26,7 +26,7 @@ from pytest_difftest._config import (
     get_workerinput,
     relative_scope_paths,
 )
-from pytest_difftest._git import get_git_commit_sha
+from pytest_difftest._git import clean_revision, get_git_commit_sha
 from pytest_difftest._storage_ops import (
     check_expected_commit,
     download_and_import_baseline,
@@ -119,6 +119,7 @@ class PytestDiffPlugin:
         self._saved: set[str] = set()
         self._failed: set[str] = set()
         self._worker_error = False
+        self._tracking_incomplete = self.baseline and _COLLECTION not in config.stash
         self._shared_calls: dict[str, set[tuple[int, str]]] = {}
         self._shared_blocks: dict[str, set[int]] = {}
         self._loaded_files: set[str] = set()
@@ -462,6 +463,8 @@ class PytestDiffPlugin:
             return
         tracker = CollectionTracker(self.config.rootpath)
         self._tracking_fixture = tracker.start()
+        if not self._tracking_fixture:
+            self._tracking_incomplete = True
         try:
             yield
         finally:
@@ -539,6 +542,7 @@ class PytestDiffPlugin:
         self._collected.update(output["difftest_collected"])
         self._merge_calls(output["difftest_shared_calls"])
         self._merge_blocks(output["difftest_shared_blocks"])
+        self._tracking_incomplete |= output["difftest_incomplete"]
 
     def _save_baseline(self, scheduled: int) -> None:
         assert self.db is not None
@@ -584,7 +588,10 @@ class PytestDiffPlugin:
         for key, value in metadata.items():
             self.db.set_metadata(key, json.dumps(value))
         self.db.set_metadata("watch_digest", self._watch_digest)
-        self.db.set_metadata("baseline_commit", self._baseline_commit or "")
+        revision = clean_revision(root, self._baseline_commit)
+        if self._baseline_commit and not revision:
+            logger.warning("pytest-difftest: Cannot verify a clean checkout. Omitting commit pin.")
+        self.db.set_metadata("baseline_commit", revision)
         self.db.set_metadata("baseline_python", self.python_version)
         self.db.set_metadata("baseline_format", BASELINE_FORMAT)
         logger.info(
@@ -610,6 +617,7 @@ class PytestDiffPlugin:
                 output["difftest_collected"] = self._collected
                 output["difftest_shared_calls"] = self._shared_calls
                 output["difftest_shared_blocks"] = self._shared_blocks
+                output["difftest_incomplete"] = self._tracking_incomplete
                 return
             save = (
                 self.baseline
@@ -624,6 +632,10 @@ class PytestDiffPlugin:
             if save:
                 if self._worker_error:
                     raise RuntimeError("An xdist worker failed to report saved tests")
+                if self._tracking_incomplete:
+                    raise RuntimeError(
+                        "Shared calls could not be tracked. Retry without profiling."
+                    )
                 self._flush_test_batch()
                 self._save_baseline(session.testscollected)
             self.db.close()

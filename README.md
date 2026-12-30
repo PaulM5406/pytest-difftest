@@ -97,7 +97,8 @@ failed, unrecorded and unfinished tests, including siblings omitted by `--lf` or
 
 Selection is a development aid. Run the full suite before merging. Changes to SQL,
 templates, environment variables, subprocesses, dynamic code or shared state can still
-escape detection. Collection tracking can be limited by another active profiler.
+escape detection. If another profiler prevents collection or shared fixture tracking,
+baseline generation fails and the next selection runs the requested scope in full.
 Use `diff_watch` for extra project files.
 
 ## Configuration
@@ -147,7 +148,9 @@ Share baselines between CI and developers using remote storage.
 | `file:///path/to/file.db` | Local filesystem | None |
 
 Use an immutable object name per commit. Build the baseline on the main branch in a
-clean checkout. An upload or download error returns a nonzero exit code.
+clean checkout. Local changes still allow a local baseline, but the plugin omits
+the commit pin if Git reports changes or untracked files. A pinned consumer
+rejects such a baseline. An upload or download error returns a nonzero exit code.
 
 ```bash
 revision=$(git rev-parse HEAD)
