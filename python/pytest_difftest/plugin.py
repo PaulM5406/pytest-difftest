@@ -37,7 +37,7 @@ from pytest_difftest._watch import selection_digest
 from pytest_difftest._xdist import is_xdist_worker
 
 # Rebuild snapshots created with older fingerprint and completeness rules.
-BASELINE_FORMAT = "4"
+BASELINE_FORMAT = "5"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
 
 logger = logging.getLogger("pytest_difftest")
@@ -781,6 +781,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register the plugin"""
+    if config.getoption("--diff-baseline") and (
+        config.getoption("setuponly", default=False) or config.getoption("setupplan", default=False)
+    ):
+        raise pytest.UsageError("--diff-baseline requires test execution, not a setup preview")
     if config.getoption("--diff-force") and not config.getoption("--diff-baseline"):
         raise pytest.UsageError("--diff-force requires --diff-baseline")
     if config.getoption("--diff-upload") and config.option.collectonly:

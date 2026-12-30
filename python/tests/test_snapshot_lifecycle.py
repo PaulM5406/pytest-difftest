@@ -12,6 +12,16 @@ def _db(project):
     return project.path / ".pytest_cache" / "pytest-difftest" / "pytest_difftest.db"
 
 
+@pytest.mark.parametrize("option", ["--setup-only", "--setup-plan"])
+def test_setup_modes_cannot_record_a_passing_test(pytester, option):
+    pytester.makepyfile(test_behavior="def test_wrong(): assert False")
+    result = pytester.runpytest_subprocess("--diff-baseline", option)
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*--diff-baseline requires test execution*"])
+    assert not _db(pytester).exists()
+    pytester.runpytest_subprocess("--diff").assert_outcomes(failed=1)
+
+
 @pytest.mark.parametrize("workers", [(), ("-n", "2")])
 @pytest.mark.parametrize("mode", [(), ("-x",), ("-k", "test_one")])
 def test_failed_or_unfinished_baseline_invalidates_old_records(pytester, workers, mode):

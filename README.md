@@ -98,6 +98,7 @@ A filtered baseline retains only successful records and reusable tests. Later ru
 failed, unrecorded and unfinished tests, including siblings omitted by `--lf` or an
 explicit node ID (including `--pyargs`).
 `--collect-only` leaves the previous reference in place.
+Baseline generation rejects `--setup-only` and `--setup-plan` because both skip test bodies.
 
 Selection is a development aid. Run the full suite before merging. Changes to SQL,
 templates, environment variables, subprocesses, dynamic code or shared state can still
