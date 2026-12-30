@@ -1,5 +1,6 @@
 """Verify early selection using real subprocesses and a conftest import sentinel."""
 
+import json
 import os
 import subprocess
 import sys
@@ -10,6 +11,38 @@ from pytest_difftest import _core
 from pytest_difftest.cli import merge_databases
 
 DATABASE = ".pytest_cache/pytest-difftest/pytest_difftest.db"
+
+
+def test_preflight_validates_the_exact_records_and_their_source_paths(tmp_path):
+    database = tmp_path / "cache #1.db"
+    root = str(tmp_path)
+    test = tmp_path / "test_shop.py"
+    test.write_text("def test_ok(): pass")
+
+    def count():
+        return _core.unchanged_test_count(str(database), root, {"baseline_commit": "abc"})
+
+    with pytest.raises(RuntimeError):
+        count()
+    assert not database.exists()
+    _core.save_baseline(str(database), root, False, [])
+    db = _core.PytestDiffDatabase(str(database))
+    nodeid = "test_shop.py::test_ok"
+    db.set_metadata("baseline_collected_nodeids", json.dumps([nodeid]))
+    db.set_metadata("baseline_commit", "abc")
+    assert count() == 0
+    fp = _core.calculate_fingerprint(str(test), root)
+    db.save_test_execution(nodeid, [fp], 0.1, False)
+    assert count() == 1
+    db.set_metadata("baseline_commit", "other")
+    assert count() == 0
+    db.set_metadata("baseline_commit", "abc")
+    other = "untracked.py::test_extra"
+    db.save_test_execution(other, [fp], 0.1, False)
+    assert count() == 0
+    db.set_metadata("baseline_collected_nodeids", json.dumps([nodeid, other]))
+    assert count() == 0
+    db.close()
 
 
 @pytest.fixture

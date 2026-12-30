@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use pyo3::prelude::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use crate::types::Fingerprint;
 
 /// Default busy timeout in milliseconds for concurrent access
 const BUSY_TIMEOUT_MS: i32 = 30_000; // 30 seconds
+const RECORDED_TESTS: &str = "SELECT DISTINCT test_name FROM test_execution";
 
 /// Result of an import or merge operation
 #[pyclass]
@@ -32,6 +33,54 @@ pub struct ImportResult {
 }
 
 type Execution = (String, Vec<Fingerprint>, f64, bool);
+
+/// One consistent, read-only view of a complete baseline before pytest starts.
+/// A preflight must never create a database or run a schema migration.
+pub(crate) struct SelectionSnapshot {
+    pub tests: usize,
+    pub hashes: HashMap<String, String>,
+}
+
+impl SelectionSnapshot {
+    pub fn read(path: &str, required: &HashMap<String, String>) -> Result<Option<Self>> {
+        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let tx = conn.transaction()?;
+        let metadata: HashMap<String, String> = tx
+            .prepare("SELECT dataid, data FROM metadata")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if required
+            .iter()
+            .any(|(key, value)| metadata.get(key) != Some(value))
+        {
+            return Ok(None);
+        }
+        let Some(nodeids) = metadata.get("baseline_collected_nodeids") else {
+            return Ok(None);
+        };
+        let mut collected: HashSet<String> = serde_json::from_str(nodeids)?;
+        let tests = collected.len();
+        if tests == 0 {
+            return Ok(None);
+        }
+        let hashes: HashMap<String, String> = tx
+            .prepare("SELECT filename, fsha FROM baseline_fp")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+
+        // Check set equality without building a second set of every test ID.
+        let mut stmt = tx.prepare(RECORDED_TESTS)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            let file = id.split_once("::").map_or(id, |(file, _)| file);
+            if !collected.remove(id) || !hashes.contains_key(file) {
+                return Ok(None);
+            }
+        }
+        Ok(collected.is_empty().then_some(Self { tests, hashes }))
+    }
+}
 
 /// Main database interface for pytest-difftest
 ///
@@ -657,7 +706,7 @@ impl PytestDiffDatabase {
 
     fn get_recorded_tests_internal(&self) -> Result<Vec<String>> {
         let conn = self.conn.read();
-        let mut stmt = conn.prepare("SELECT DISTINCT test_name FROM test_execution")?;
+        let mut stmt = conn.prepare(RECORDED_TESTS)?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut tests: Vec<String> = rows.collect::<std::result::Result<_, _>>()?;
         tests.sort();

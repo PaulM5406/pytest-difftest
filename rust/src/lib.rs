@@ -18,7 +18,7 @@ mod types;
 pub use database::{ImportResult, PytestDiffDatabase};
 pub use fingerprint::{
     calculate_fingerprint, detect_changes, process_coverage_data, process_coverage_with_shared,
-    save_baseline, shared_checksums, sources_unchanged,
+    save_baseline, shared_checksums, sources_unchanged, unchanged_test_count,
 };
 pub use fingerprint_cache::FingerprintCache;
 pub use parser::parse_module;
@@ -41,6 +41,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(calculate_fingerprint, m)?)?;
     m.add_function(wrap_pyfunction!(detect_changes, m)?)?;
     m.add_function(wrap_pyfunction!(sources_unchanged, m)?)?;
+    m.add_function(wrap_pyfunction!(unchanged_test_count, m)?)?;
     m.add_function(wrap_pyfunction!(save_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(shared_checksums, m)?)?;
     m.add_function(wrap_pyfunction!(process_coverage_data, m)?)?;

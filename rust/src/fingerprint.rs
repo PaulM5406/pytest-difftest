@@ -12,13 +12,37 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-use crate::database::PytestDiffDatabase;
+use crate::database::{PytestDiffDatabase, SelectionSnapshot};
 use crate::parser::parse_module_internal;
 use crate::types::{Block, ChangedFiles, Fingerprint};
+
+// Large pools spend more CPU contending for small reads. Keep work stealing
+// for uneven source sizes and leave the global pool available for AST parsing.
+fn read_sources<T: Send>(read: impl FnOnce() -> T + Send) -> T {
+    const MAX_READERS: usize = 16;
+    static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+        if std::env::var_os("RAYON_NUM_THREADS").is_some()
+            || std::thread::available_parallelism().ok()?.get() <= MAX_READERS
+        {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(MAX_READERS)
+            .build()
+            .ok()
+    });
+
+    if rayon::current_thread_index().is_none() {
+        if let Some(pool) = &*POOL {
+            return pool.install(read);
+        }
+    }
+    read()
+}
 
 /// Convert an absolute path to a relative path by stripping the project root prefix.
 /// Falls back to the original path if it doesn't start with project_root.
@@ -320,9 +344,10 @@ pub fn detect_changes(
     project_root: &str,
     scope_paths: Vec<String>,
 ) -> PyResult<ChangedFiles> {
-    let changes = detect_changes_internal(db_path, project_root, scope_paths).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to detect changes: {}", e))
-    })?;
+    let changes = read_sources(|| detect_changes_internal(db_path, project_root, scope_paths))
+        .map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to detect changes: {}", e))
+        })?;
 
     Ok(changes)
 }
@@ -604,10 +629,33 @@ fn scan_python_files(root: &str, preflight: bool) -> Result<SourceScan> {
     })
 }
 
+/// Return zero on a partial or incompatible snapshot to defer to pytest.
+#[pyfunction]
+pub fn unchanged_test_count(
+    db_path: &str,
+    root: &str,
+    required: HashMap<String, String>,
+) -> PyResult<usize> {
+    let snapshot = SelectionSnapshot::read(db_path, &required)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let Some(snapshot) = snapshot else {
+        return Ok(0);
+    };
+    Ok(if sources_unchanged(root, snapshot.hashes) {
+        snapshot.tests
+    } else {
+        0
+    })
+}
+
 /// Compare bytes, including comments and encoding declarations. Even a change
 /// that preserves AST checksums can make a module fail at import time.
 #[pyfunction]
 pub fn sources_unchanged(root: &str, hashes: HashMap<String, String>) -> bool {
+    read_sources(|| check_sources(root, &hashes))
+}
+
+fn check_sources(root: &str, hashes: &HashMap<String, String>) -> bool {
     let Ok(scan) = scan_python_files(root, true) else {
         return false;
     };
