@@ -29,8 +29,6 @@ CREATE TABLE IF NOT EXISTS test_execution (
 -- Indexes for fast test lookups
 CREATE INDEX IF NOT EXISTS ix_test_execution_environment_id
     ON test_execution(environment_id);
-CREATE INDEX IF NOT EXISTS ix_test_execution_test_name
-    ON test_execution(test_name);
 CREATE INDEX IF NOT EXISTS ix_test_execution_name_env
     ON test_execution(test_name, environment_id);
 
@@ -44,9 +42,6 @@ CREATE TABLE IF NOT EXISTS file_fp (
     UNIQUE(filename, fsha, method_checksums)
 );
 
-CREATE INDEX IF NOT EXISTS ix_file_fp_filename
-    ON file_fp(filename);
-
 -- Junction table: test_execution <-> file_fp (many-to-many)
 CREATE TABLE IF NOT EXISTS test_execution_file_fp (
     test_execution_id INTEGER NOT NULL,
@@ -54,7 +49,7 @@ CREATE TABLE IF NOT EXISTS test_execution_file_fp (
     PRIMARY KEY (test_execution_id, fingerprint_id),
     FOREIGN KEY(test_execution_id) REFERENCES test_execution(id) ON DELETE CASCADE,
     FOREIGN KEY(fingerprint_id) REFERENCES file_fp(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS ix_test_execution_file_fp_fingerprint
     ON test_execution_file_fp(fingerprint_id);
@@ -80,6 +75,3 @@ CREATE TABLE IF NOT EXISTS baseline_fp (
     fsha TEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS ix_baseline_fp_filename
-    ON baseline_fp(filename);

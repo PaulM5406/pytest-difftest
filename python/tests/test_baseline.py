@@ -54,6 +54,28 @@ def test_baseline_revert_scenario():
         assert len(changes.changed_blocks) == 0
 
 
+def test_snapshot_is_portable_between_symlink_and_real_root(tmp_path):
+    from pytest_difftest import _core
+
+    project = tmp_path / "workspace"
+    project.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(project, target_is_directory=True)
+    source = project / "price.py"
+    source.write_text("def price(): return 10")
+    db = str(tmp_path / "reference.db")
+    assert _core.save_baseline(db, str(link), False, [str(link)]) == 1
+    hashes = {"price.py": _core.calculate_fingerprint(str(source)).file_hash}
+    for root in (link, project):
+        assert not _core.detect_changes(db, str(root), [str(root)]).has_changes()
+        assert _core.sources_unchanged(str(root), hashes)
+    source.write_text("def price(): return 20")
+    assert _core.detect_changes(db, str(link), [str(link)]).modified == ["price.py"]
+    assert not _core.sources_unchanged(str(link), hashes)
+    source.unlink()
+    assert _core.detect_changes(db, str(link), [str(link)]).modified == ["price.py"]
+
+
 def test_save_baseline_function():
     """Test the save_baseline function directly"""
     from pytest_difftest import _core

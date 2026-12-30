@@ -2,6 +2,9 @@
 pytest-difftest: Blazingly fast test selection for pytest
 
 Only run tests affected by your changes, powered by Rust.
+
+The CLI imports this package before pytest installs its assertion hook.
+PYTEST_DONT_REWRITE
 """
 
 from importlib.metadata import PackageNotFoundError, version

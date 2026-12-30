@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -15,138 +14,85 @@ def _is_remote_url(path: str) -> bool:
     return path.startswith("s3://") or path.startswith("file://")
 
 
-def _resolve_inputs(inputs: list[str]) -> tuple[list[str], Path | None]:
-    """Resolve inputs into local .db file paths.
-
-    Each input can be:
-    - A local .db file path (e.g. input1.db)
-    - A local directory (e.g. ./results/) — collects all .db files from it
-    - A remote prefix ending with / (e.g. s3://bucket/run-123/) — downloads all .db files
-    - A remote single file URL (e.g. s3://bucket/specific.db) — downloads that file
-
-    Returns:
-        (local_paths, temp_dir) — temp_dir is set if any remote files were downloaded.
-    """
+def _resolve_inputs(inputs: list[str], temp_dir: Path, output: Path | str) -> list[str]:
+    """Resolve all shards before merging. An empty prefix is a missing input."""
     from pytest_difftest._storage_ops import download_remote_databases
 
     local_paths: list[str] = []
-    temp_dir: Path | None = None
-
-    for input_path in inputs:
-        if _is_remote_url(input_path):
-            if temp_dir is None:
-                temp_dir = Path(tempfile.mkdtemp(prefix="pytest_difftest_merge_"))
-            remote_files = download_remote_databases(input_path, temp_dir)
-            print(f"Downloaded {len(remote_files)} database(s) from {input_path}")
-            local_paths.extend(str(f) for f in remote_files)
-        elif Path(input_path).is_dir():
-            db_files = sorted(Path(input_path).glob("*.db"))
-            print(f"Found {len(db_files)} database(s) in {input_path}")
-            local_paths.extend(str(f) for f in db_files)
+    for index, value in enumerate(inputs):
+        if _is_remote_url(value):
+            files = download_remote_databases(value, temp_dir / str(index), exclude=output)
+            print(f"Downloaded {len(files)} database(s) from {value}")
+        elif Path(value).is_dir():
+            files = sorted(p for p in Path(value).glob("*.db") if p.resolve() != output)
+            print(f"Found {len(files)} database(s) in {value}")
+        elif Path(value).is_file():
+            files = [Path(value)]
         else:
-            local_paths.append(input_path)
+            raise FileNotFoundError(f"Input not found: {value}")
+        if not files:
+            raise ValueError(f"No .db files found in {value}")
+        local_paths.extend(str(p) for p in files)
 
-    return local_paths, temp_dir
+    return local_paths
 
 
-def merge_databases(output: str, inputs: list[str]) -> int:
-    """Merge multiple pytest-difftest databases into one.
-
-    Args:
-        output: Local path or remote URL (s3://...) for the merged database.
-        inputs: List of input sources. Each can be a local path, a remote prefix
-            (s3://bucket/prefix/) to download all .db files, or a remote single
-            file URL (s3://bucket/file.db).
-
-    Returns:
-        Exit code (0 for success, 1 for failure).
-    """
+def merge_databases(output: str, inputs: list[str], *, expected_commit: str | None = None) -> int:
+    """Merge a fresh snapshot and publish it only after every input succeeds."""
     from pytest_difftest._core import PytestDiffDatabase
+    from pytest_difftest._storage_ops import upload_to_remote
+    from pytest_difftest.storage.local import LocalStorage
 
     if not inputs:
         print("Error: At least one input database required", file=sys.stderr)
         return 1
 
-    # Verify local inputs exist
-    for input_path in inputs:
-        if not _is_remote_url(input_path) and not Path(input_path).exists():
-            print(f"Error: Input not found: {input_path}", file=sys.stderr)
-            return 1
-
-    # If output is a remote URL, use a temp file locally and upload at the end
-    remote_output = output if _is_remote_url(output) else None
-    if remote_output:
-        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        local_output = tmp.name
-        tmp.close()
-    else:
-        local_output = output
-
-    # Resolve remote inputs to local files
-    temp_dir: Path | None = None
+    destination = None if _is_remote_url(output) else Path(output).resolve()
     try:
-        local_inputs, temp_dir = _resolve_inputs(inputs)
-    except Exception as e:
-        print(f"Error: Failed to download remote inputs: {e}", file=sys.stderr)
-        return 1
-
-    if not local_inputs:
-        print("Error: No .db files found in the provided inputs", file=sys.stderr)
-        if temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    try:
-        local_path = Path(local_output)
-        db = PytestDiffDatabase(str(local_path))
-
-        # Check for commit consistency before merging
-        _check_merge_commit_consistency(db, local_inputs)
-
-        total_baselines = 0
-        total_tests = 0
-        for input_path in local_inputs:
-            result = db.merge_baseline_from(input_path)
-            print(
-                f"Merged {result.baseline_count} baselines"
-                f" and {result.test_execution_count} test executions from {Path(input_path).name}"
-            )
-            total_baselines += result.baseline_count
-            total_tests += result.test_execution_count
-
-        db.close()
-        print(f"Total: {total_baselines} baselines and {total_tests} test executions")
-
-        # Upload if output is a remote URL
-        if remote_output:
-            from pytest_difftest._storage_ops import upload_to_remote
-
+        # Keep the staged output on the destination filesystem for atomic replacement.
+        parent = destination.parent if destination else None
+        with tempfile.TemporaryDirectory(dir=parent) as temp:
+            target = destination or output
+            if output.startswith("file://"):
+                target = LocalStorage(output).root
+            local_inputs = _resolve_inputs(inputs, Path(temp), target)
+            staged = Path(temp) / "merged.db"
+            db = PytestDiffDatabase(str(staged))
             try:
-                upload_to_remote(remote_output, local_path)
-                print(f"Uploaded merged database to {remote_output}")
-            except Exception as e:
-                print(f"Error: Failed to upload to {remote_output}: {e}", file=sys.stderr)
-                return 1
-
+                _check_merge_commit_consistency(db, local_inputs, expected_commit)
+                total_baselines = 0
+                total_tests = 0
+                for input_path in local_inputs:
+                    result = db.merge_baseline_from(input_path)
+                    total_baselines += result.baseline_count
+                    total_tests += result.test_execution_count
+            finally:
+                db.close()
+            del db  # Release SQLite's file handle before replacing the output.
+            if destination:
+                staged.replace(destination)
+            else:
+                upload_to_remote(output, staged)
+                print(f"Uploaded merged database to {output}")
+            print(f"Total: {total_baselines} baselines and {total_tests} test executions")
         return 0
-    finally:
-        if temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        if remote_output:
-            Path(local_output).unlink(missing_ok=True)
+    except Exception as exc:
+        print(f"Error: Failed to merge baselines: {exc}", file=sys.stderr)
+        return 1
 
 
-def _check_merge_commit_consistency(db: Any, inputs: list[str]) -> None:
-    """Check that all input databases have the same baseline_commit."""
-    commits: dict[str, list[str]] = {}  # commit -> list of filenames
+def _check_merge_commit_consistency(
+    db: Any, inputs: list[str], expected_commit: str | None
+) -> None:
+    """When pinned, every input must have the expected commit, including cached shards."""
+    from pytest_difftest._storage_ops import check_expected_commit
 
+    commits: dict[str, list[str]] = {}
     for input_path in inputs:
-        try:
-            commit = db.get_external_metadata(input_path, "baseline_commit")
-            if commit:
-                commits.setdefault(commit, []).append(Path(input_path).name)
-        except Exception:
-            pass  # Silently skip if we can't read metadata
+        commit = db.get_external_metadata(input_path, "baseline_commit")
+        check_expected_commit(commit, expected_commit)
+        if commit:
+            commits.setdefault(commit, []).append(Path(input_path).name)
 
     if len(commits) > 1:
         details = ", ".join(f"{sha[:8]}({len(files)} files)" for sha, files in commits.items())
@@ -209,11 +155,19 @@ def inspect_database(db_path: str, test: str | None, file: str | None) -> int:
 
 def main() -> int:
     """Main entry point for pytest-difftest CLI."""
+    if sys.argv[1:2] == ["run"]:
+        from pytest_difftest._run import run
+
+        return run(sys.argv[2:])
+
     parser = argparse.ArgumentParser(
         prog="pytest-difftest",
         description="pytest-difftest command line tools",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    subparsers.add_parser(
+        "run", help="Run pytest --diff [pytest args], skipping startup for an empty selection"
+    )
 
     # merge command
     merge_parser = subparsers.add_parser(
@@ -237,6 +191,11 @@ def main() -> int:
         "or remote URLs (prefix ending with / downloads all .db files)",
     )
 
+    merge_parser.add_argument(
+        "--expected-commit",
+        help="Require every input baseline to have this exact Git commit SHA",
+    )
+
     # inspect command
     inspect_parser = subparsers.add_parser(
         "inspect",
@@ -255,7 +214,7 @@ def main() -> int:
         return 0
 
     if args.command == "merge":
-        return merge_databases(args.output, args.inputs)
+        return merge_databases(args.output, args.inputs, expected_commit=args.expected_commit)
 
     if args.command == "inspect":
         return inspect_database(args.db_path, args.test, args.file)

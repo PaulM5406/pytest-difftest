@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [v0.4.0] - 2026-12-30
+
+### Added
+
+- `pytest-difftest run` can skip conftest loading and collection for a verified unchanged request. Other requests continue with `pytest --diff`.
+- `--diff-expected-commit` and `merge --expected-commit` check the exact Git revision of downloaded and merged snapshots.
+- `diff_watch` tracks project files used outside Python coverage.
+
+### Changed
+
+- **Rebuild existing baselines with `pytest --diff-baseline --diff-force`.** Older snapshots trigger a full run. Use the same Python patch version to create and consume a snapshot.
+- The xdist controller selects tests once. Workers batch coverage writes and report completion to the controller.
+- Baseline uploads and merges validate inputs and publish complete snapshots atomically. Use a single object URL for a remote baseline and a trailing slash for a merge prefix.
+- Coverage processing reuses parsed blocks and matches each dependency fingerprint once.
+- Local baselines and remote downloads follow pytest's `cache_dir` setting. A custom cache can keep CI imports separate from a developer's own baseline.
+
+### Fixed
+
+- Return the correct exit code on pytest 7 when warnings are treated as errors during early selection.
+- Keep failed, unrecorded and unfinished tests eligible after partial or interrupted runs. Reject setup previews during baseline generation.
+- Track cross-module fixtures, collection calls, cached helpers and imports more precisely.
+- Fall back to the full scope when source files disappear from the scan, imports can fail or collection settings change.
+- Keep snapshot paths relative when the checkout root is a symlink and reuse identical downloads across filesystem metadata changes on macOS.
+
 ## [v0.3.0] - 2026-02-23
 
 ### Added

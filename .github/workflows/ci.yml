@@ -56,17 +56,19 @@ jobs:
   python-tests:
     name: "Python ${{ matrix.python-version }} (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.9", "3.12", "3.13", "3.14"]
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             python-version: "3.12"
-          - os: macos-latest
+          - os: macos-15-intel
             python-version: "3.13"
-          - os: macos-latest
+          - os: macos-15
             python-version: "3.14"
     steps:
       - uses: actions/checkout@v4
@@ -75,10 +77,24 @@ jobs:
           toolchain: "1.93"
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --all-extras --dev --python "${{ matrix.python-version }}"
+      - run: uv sync --locked --all-extras --dev
       - run: uv tool install maturin
       - run: maturin develop --uv
-      - run: uv run pytest
+      - name: Check the interpreter and installed package versions
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          import sys
+          from pytest_difftest import __version__, _core
+          assert f"{sys.version_info.major}.{sys.version_info.minor}" == os.environ["UV_PYTHON"]
+          assert __version__ == _core.__version__
+          PY
+      - run: .venv/bin/python -m pytest
+      - name: Test early selection with pytest 7 and coverage 7.0
+        if: matrix.python-version == '3.9'
+        run: |
+          uv pip install "pytest==7.0.0" "coverage==7.0.0" "pytest-xdist==3.1.0"
+          .venv/bin/python -m pytest -q python/tests/test_run.py
 
   xdist-tests:
     name: "xdist compatibility"

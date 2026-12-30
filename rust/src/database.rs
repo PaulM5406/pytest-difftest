@@ -31,6 +31,8 @@ pub struct ImportResult {
     pub test_execution_count: usize,
 }
 
+type Execution = (String, Vec<Fingerprint>, f64, bool);
+
 /// Main database interface for pytest-difftest
 ///
 /// Manages the pytest-difftest SQLite database with optimizations:
@@ -42,7 +44,6 @@ pub struct ImportResult {
 pub struct PytestDiffDatabase {
     conn: Arc<RwLock<Connection>>,
     cache: Arc<Cache>,
-    current_environment_id: Arc<RwLock<Option<i64>>>,
 }
 
 impl PytestDiffDatabase {
@@ -89,7 +90,6 @@ impl PytestDiffDatabase {
         Ok(Self {
             conn: Arc::new(RwLock::new(conn)),
             cache: Arc::new(Cache::new()),
-            current_environment_id: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -107,51 +107,6 @@ impl PytestDiffDatabase {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .context("Failed to checkpoint WAL")?;
         Ok(())
-    }
-
-    /// Get or create environment ID for current Python environment
-    fn get_or_create_environment(&self, env_name: &str, python_version: &str) -> Result<i64> {
-        // Check cache first
-        {
-            let cached_id = self.current_environment_id.read();
-            if let Some(id) = *cached_id {
-                return Ok(id);
-            }
-        }
-
-        let conn = self.conn.write();
-
-        // Try to find existing environment
-        let existing_id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM environment WHERE environment_name = ?1 AND python_version = ?2",
-                params![env_name, python_version],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("Failed to query environment")?;
-
-        let env_id = if let Some(id) = existing_id {
-            id
-        } else {
-            // Create new environment
-            conn.execute(
-                "INSERT INTO environment (environment_name, system_packages, python_version)
-                 VALUES (?1, ?2, ?3)",
-                params![env_name, "", python_version],
-            )
-            .context("Failed to insert environment")?;
-
-            conn.last_insert_rowid()
-        };
-
-        // Cache the environment ID
-        {
-            let mut cached_id = self.current_environment_id.write();
-            *cached_id = Some(env_id);
-        }
-
-        Ok(env_id)
     }
 
     /// Store or retrieve fingerprint ID (used in tests)
@@ -305,6 +260,35 @@ impl PytestDiffDatabase {
             })
     }
 
+    /// Store one worker batch atomically, sharing fingerprint lookups across tests.
+    #[pyo3(signature = (executions, python_version = "3.12"))]
+    fn save_test_executions(
+        &mut self,
+        executions: Vec<Execution>,
+        python_version: &str,
+    ) -> PyResult<()> {
+        self.save_test_executions_internal(&executions, python_version)
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to save test executions: {e:#}"
+                ))
+            })
+    }
+
+    /// Keep only executions valid for this shard and interpreter.
+    fn retain_test_executions(
+        &mut self,
+        valid_nodeids: Vec<String>,
+        python_version: &str,
+    ) -> PyResult<()> {
+        self.retain_test_executions_internal(&valid_nodeids, python_version)
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to retain test executions: {e:#}"
+                ))
+            })
+    }
+
     /// Get list of tests affected by changed blocks
     ///
     /// # Arguments
@@ -333,6 +317,13 @@ impl PytestDiffDatabase {
                 e
             ))
         })
+    }
+
+    /// Include observed dependencies in excluded directories, where the normal
+    /// source walk cannot detect edits. Ignore unused fingerprints of old runs.
+    fn untracked_files(&self, observed: HashSet<String>) -> PyResult<Vec<String>> {
+        self.untracked_files_internal(observed)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Get stored fingerprint for a file
@@ -493,156 +484,174 @@ impl PytestDiffDatabase {
         failed: bool,
         python_version: &str,
     ) -> Result<()> {
-        // Get or create environment
-        let env_id = self.get_or_create_environment("default", python_version)?;
+        self.save_test_executions_internal(
+            &[(test_name.to_owned(), fingerprints, duration, failed)],
+            python_version,
+        )
+    }
 
+    fn save_test_executions_internal(
+        &mut self,
+        executions: &[Execution],
+        python_version: &str,
+    ) -> Result<()> {
+        if executions.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.write();
-
-        // Use BEGIN IMMEDIATE for fail-fast on write conflicts (pytest-xdist compatibility)
+        // Take the writer lock before looking up the environment. Two workers can
+        // otherwise both see an empty table and race to insert the first row.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        // Delete previous executions for this test in this environment
-        // This keeps the database from growing unbounded
         tx.execute(
-            "DELETE FROM test_execution
-             WHERE environment_id = ?1 AND test_name = ?2",
-            params![env_id, test_name],
-        )
-        .context("Failed to delete old test execution")?;
+            "INSERT OR IGNORE INTO environment (environment_name, system_packages, python_version)
+             VALUES ('default', '', ?1)",
+            [python_version],
+        )?;
+        let env_id: i64 = tx.query_row(
+            "SELECT id FROM environment
+             WHERE environment_name = 'default' AND system_packages = '' AND python_version = ?1",
+            [python_version],
+            |row| row.get(0),
+        )?;
 
-        // Insert test execution
-        tx.execute(
-            "INSERT INTO test_execution (environment_id, test_name, duration, failed, forced)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![env_id, test_name, duration, if failed { 1 } else { 0 }, 0],
-        )
-        .context("Failed to insert test execution")?;
-
-        let test_execution_id = tx.last_insert_rowid();
-
-        // Insert fingerprints and link to test
-        for fp in fingerprints {
-            let fp_id = self.get_or_create_fingerprint_in_tx(&tx, &fp)?;
-
-            tx.execute(
+        {
+            let mut delete = tx.prepare_cached(
+                "DELETE FROM test_execution WHERE environment_id = ?1 AND test_name = ?2",
+            )?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO test_execution (environment_id, test_name, duration, failed, forced)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+            )?;
+            let mut lookup = tx.prepare_cached(
+                "SELECT id FROM file_fp WHERE filename = ?1 AND fsha = ?2 AND method_checksums = ?3",
+            )?;
+            let mut insert_fp = tx.prepare_cached(
+                "INSERT INTO file_fp (filename, fsha, method_checksums, mtime)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut link = tx.prepare_cached(
                 "INSERT INTO test_execution_file_fp (test_execution_id, fingerprint_id)
                  VALUES (?1, ?2)",
-                params![test_execution_id, fp_id],
-            )
-            .context("Failed to link test to fingerprint")?;
+            )?;
+
+            // Borrow keys from the batch. IDs are only valid for this transaction.
+            let mut ids = HashMap::new();
+            for (name, fingerprints, duration, failed) in executions {
+                delete.execute(params![env_id, name])?;
+                let execution_id = insert.insert(params![env_id, name, duration, failed])?;
+                for fp in fingerprints {
+                    let key = (&fp.filename, &fp.file_hash, &fp.checksums);
+                    let id = match ids.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let blob = serialize_checksums(&fp.checksums);
+                            let existing: Option<i64> = lookup
+                                .query_row(params![fp.filename, fp.file_hash, blob], |row| {
+                                    row.get(0)
+                                })
+                                .optional()?;
+                            let id = match existing {
+                                Some(id) => id,
+                                None => insert_fp.insert(params![
+                                    fp.filename,
+                                    fp.file_hash,
+                                    blob,
+                                    fp.mtime
+                                ])?,
+                            };
+                            *entry.insert(id)
+                        }
+                    };
+                    link.execute(params![execution_id, id])?;
+                }
+            }
         }
-
-        tx.commit().context("Failed to commit transaction")?;
-
+        tx.commit()?;
+        self.cache.clear();
         Ok(())
     }
 
-    fn get_or_create_fingerprint_in_tx(
-        &self,
-        tx: &rusqlite::Transaction,
-        fp: &Fingerprint,
-    ) -> Result<i64> {
-        let checksums_blob = serialize_checksums(&fp.checksums);
-
-        let existing_id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM file_fp
-                 WHERE filename = ?1 AND fsha = ?2 AND method_checksums = ?3",
-                params![&fp.filename, &fp.file_hash, checksums_blob],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if let Some(id) = existing_id {
-            // Exact match found - reuse it
-            Ok(id)
-        } else {
-            // No exact match - insert new fingerprint
-            // We always insert new fingerprints to maintain history
-            // Change detection relies on comparing current state vs stored state
-            tx.execute(
-                "INSERT INTO file_fp (filename, method_checksums, mtime, fsha)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![&fp.filename, checksums_blob, fp.mtime, &fp.file_hash],
-            )?;
-            Ok(tx.last_insert_rowid())
+    fn retain_test_executions_internal(
+        &mut self,
+        valid_nodeids: &[String],
+        python_version: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.write();
+        let tx = conn.transaction()?;
+        // Cascades clear stale executions and their dependency links. A shard
+        // must never overwrite another shard's newer result with a cached row.
+        let environments = tx.execute(
+            "DELETE FROM environment WHERE environment_name IS NOT 'default'
+             OR system_packages IS NOT '' OR python_version IS NOT ?1",
+            [python_version],
+        )?;
+        // One array parameter avoids SQLite's bound-variable limit on large suites.
+        let tests = tx.execute(
+            "DELETE FROM test_execution WHERE test_name NOT IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(valid_nodeids)?],
+        )?;
+        if environments > 0 || tests > 0 {
+            Self::remove_orphan_fingerprints(&tx)?;
         }
+        tx.commit()?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    fn remove_orphan_fingerprints(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "DELETE FROM file_fp WHERE NOT EXISTS (
+                 SELECT 1 FROM test_execution_file_fp WHERE fingerprint_id = file_fp.id
+             )",
+            [],
+        )?;
+        Ok(())
     }
 
     fn get_affected_tests_internal(
         &self,
         changed_blocks: HashMap<String, Vec<i32>>,
     ) -> Result<Vec<String>> {
-        if changed_blocks.is_empty() {
-            return Ok(vec![]);
-        }
-
         let conn = self.conn.read();
-
-        // Build a single query for all changed files (more efficient than N queries)
-        let filenames: Vec<&str> = changed_blocks.keys().map(|s| s.as_str()).collect();
-
-        // Create placeholders for IN clause: (?1, ?2, ?3, ...)
-        let placeholders: String = (1..=filenames.len())
-            .map(|i| format!("?{}", i))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let query = format!(
-            "SELECT DISTINCT te.test_name, fp.filename, fp.method_checksums
-             FROM test_execution te
-             JOIN test_execution_file_fp teff ON te.id = teff.test_execution_id
-             JOIN file_fp fp ON teff.fingerprint_id = fp.id
-             WHERE fp.filename IN ({})",
-            placeholders
-        );
-
-        let mut stmt = conn.prepare(&query)?;
-
-        // Convert filenames to rusqlite params
-        let params: Vec<&dyn rusqlite::ToSql> = filenames
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-
-        // Pre-compute changed checksums as HashSets for O(1) lookup
-        let changed_checksum_sets: HashMap<&str, HashSet<i32>> = changed_blocks
-            .iter()
-            .map(|(filename, checksums)| (filename.as_str(), checksums.iter().copied().collect()))
-            .collect();
-
-        // Cache deserialized blobs to avoid re-deserializing the same blob
-        let mut blob_cache: HashMap<Vec<u8>, Vec<i32>> = HashMap::new();
-
-        let mut affected_tests: HashSet<String> = HashSet::new();
-
-        let rows = stmt.query_map(params.as_slice(), |row| {
-            let test_name: String = row.get(0)?;
-            let filename: String = row.get(1)?;
-            let blob: Vec<u8> = row.get(2)?;
-            Ok((test_name, filename, blob))
-        })?;
-
-        for row_result in rows {
-            let (test_name, filename, blob) = row_result?;
-
-            // Get or compute deserialized checksums (cache for efficiency)
-            let file_checksums = blob_cache
-                .entry(blob.clone())
-                .or_insert_with(|| deserialize_checksums(&blob));
-
-            // Check if any changed checksum for this file matches
-            if let Some(changed_set) = changed_checksum_sets.get(filename.as_str()) {
-                if file_checksums.iter().any(|c| changed_set.contains(c)) {
-                    affected_tests.insert(test_name);
+        let snapshot = conn.unchecked_transaction()?;
+        // Match each distinct fingerprint once, before expanding it to all the
+        // tests that used it. Bind one filename at a time to avoid SQLite's
+        // variable limit and large temporary DISTINCT tables on broad changes.
+        let mut files = snapshot
+            .prepare_cached("SELECT id, method_checksums FROM file_fp WHERE filename = ?1")?;
+        let mut dependents = snapshot.prepare_cached(
+            "SELECT test_execution_id FROM test_execution_file_fp WHERE fingerprint_id = ?1",
+        )?;
+        let mut ids = HashSet::new();
+        for (filename, checksums) in changed_blocks {
+            let changed: HashSet<_> = checksums.into_iter().collect();
+            let mut fingerprints = files.query([&filename])?;
+            while let Some(fp) = fingerprints.next()? {
+                let (blocks, tail) = fp.get_ref(1)?.as_blob()?.as_chunks::<4>();
+                anyhow::ensure!(tail.is_empty(), "Invalid checksum data for {filename}");
+                if !blocks
+                    .iter()
+                    .any(|b| changed.contains(&i32::from_le_bytes(*b)))
+                {
+                    continue;
+                }
+                let mut tests = dependents.query([fp.get::<_, i64>(0)?])?;
+                while let Some(test) = tests.next()? {
+                    ids.insert(test.get::<_, i64>(0)?);
                 }
             }
         }
 
-        // Convert HashSet to sorted Vec for consistent ordering
-        let mut result: Vec<String> = affected_tests.into_iter().collect();
-        result.sort();
-
+        // Test names are often long parametrized node IDs. Read each once
+        // regardless of the number of matching dependencies.
+        let mut names =
+            snapshot.prepare_cached("SELECT test_name FROM test_execution WHERE id = ?1")?;
+        let mut result = Vec::with_capacity(ids.len());
+        for id in ids {
+            result.push(names.query_row([id], |row| row.get::<_, String>(0))?);
+        }
+        result.sort_unstable();
+        result.dedup();
         Ok(result)
     }
 
@@ -653,6 +662,25 @@ impl PytestDiffDatabase {
         let mut tests: Vec<String> = rows.collect::<std::result::Result<_, _>>()?;
         tests.sort();
         Ok(tests)
+    }
+
+    fn untracked_files_internal(&self, mut observed: HashSet<String>) -> Result<Vec<String>> {
+        let conn = self.conn.read();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT fp.filename FROM file_fp fp
+             WHERE NOT EXISTS (SELECT 1 FROM baseline_fp b WHERE b.filename = fp.filename)
+             AND EXISTS (SELECT 1 FROM test_execution_file_fp l WHERE l.fingerprint_id = fp.id)",
+        )?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            observed.insert(row?);
+        }
+        let mut stmt = conn.prepare("SELECT filename FROM baseline_fp")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            observed.remove(&row?);
+        }
+        let mut result: Vec<_> = observed.into_iter().collect();
+        result.sort_unstable();
+        Ok(result)
     }
 
     fn get_stats_internal(&self) -> Result<HashMap<String, i64>> {
@@ -702,29 +730,37 @@ impl PytestDiffDatabase {
     pub fn save_baseline_fingerprints_batch(
         &mut self,
         fingerprints: Vec<Fingerprint>,
+        deleted: &[String],
     ) -> Result<usize> {
         let mut conn = self.conn.write();
 
         // Start transaction
         let tx = conn.transaction()?;
 
-        let mut count = 0;
-        for fp in fingerprints {
-            let checksums_blob = serialize_checksums(&fp.checksums);
-
-            tx.execute(
+        let count = fingerprints.len();
+        {
+            let mut remove = tx.prepare("DELETE FROM baseline_fp WHERE filename = ?1")?;
+            for filename in deleted {
+                remove.execute([filename])?;
+            }
+            let mut insert = tx.prepare(
                 "INSERT OR REPLACE INTO baseline_fp (filename, method_checksums, mtime, fsha)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![&fp.filename, checksums_blob, fp.mtime, &fp.file_hash],
-            )
-            .context("Failed to save baseline fingerprint in batch")?;
-
-            count += 1;
+            )?;
+            for fp in fingerprints {
+                insert.execute(params![
+                    fp.filename,
+                    serialize_checksums(&fp.checksums),
+                    fp.mtime,
+                    fp.file_hash
+                ])?;
+            }
         }
-
-        // Commit transaction
+        // Replacing test executions leaves unused fingerprints. Sweep once per
+        // baseline, never once per test.
+        Self::remove_orphan_fingerprints(&tx)?;
         tx.commit()?;
-
+        self.cache.clear();
         Ok(count)
     }
 
@@ -744,85 +780,102 @@ impl PytestDiffDatabase {
 
     /// Merge metadata from attached source_db into the main database.
     ///
-    /// Most metadata keys use INSERT OR REPLACE (last writer wins).
-    /// `baseline_scope` is special: its JSON arrays are unioned so that
-    /// merging databases with different scopes produces the combined scope.
+    /// Keep all collected node IDs so a failed test in an earlier shard is
+    /// still retried even when other tests in the same file passed.
     fn merge_metadata(conn: &Connection) -> Result<()> {
-        // Read existing baseline_scope from target (before overwrite)
-        let existing_scope: Option<String> = conn
-            .query_row(
-                "SELECT data FROM metadata WHERE dataid = 'baseline_scope'",
-                [],
-                |row| row.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT src.dataid, src.data, dst.data FROM source_db.metadata src
+             LEFT JOIN metadata dst USING (dataid)
+             WHERE src.dataid != 'baseline_commit'",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (key, incoming, existing) in rows {
+            let value = match (key.as_str(), existing) {
+                ("baseline_shared_blocks", Some(current)) => {
+                    type Shared =
+                        std::collections::BTreeMap<String, std::collections::BTreeSet<i32>>;
+                    let mut blocks: Shared = serde_json::from_str(&current)?;
+                    for (file, sums) in serde_json::from_str::<Shared>(&incoming)? {
+                        blocks.entry(file).or_default().extend(sums);
+                    }
+                    serde_json::to_string(&blocks)?
+                }
+                (
+                    "baseline_scope"
+                    | "baseline_collected_nodeids"
+                    | "baseline_failed_nodeids"
+                    | "baseline_partial_files"
+                    | "baseline_untracked_files"
+                    | "baseline_shared_files",
+                    Some(current),
+                ) => Self::union_json_arrays(&current, &incoming)?,
+                _ => incoming,
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata (dataid, data) VALUES (?1, ?2)",
+                params![key, value],
             )
-            .optional()
-            .context("Failed to read existing baseline_scope")?;
-
-        // Overwrite all metadata from source
-        conn.execute(
-            "INSERT OR REPLACE INTO metadata (dataid, data)
-             SELECT dataid, data FROM source_db.metadata",
-            [],
-        )
-        .context("Failed to merge metadata from source")?;
-
-        // Union baseline_scope arrays if both sides had one
-        if let Some(existing) = existing_scope {
-            let source_scope: Option<String> = conn
-                .query_row(
-                    "SELECT data FROM metadata WHERE dataid = 'baseline_scope'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("Failed to read source baseline_scope")?;
-
-            if let Some(source) = source_scope {
-                let merged = Self::union_json_arrays(&existing, &source)?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO metadata (dataid, data) VALUES ('baseline_scope', ?1)",
-                    params![merged],
-                )
-                .context("Failed to write merged baseline_scope")?;
-            }
+            .with_context(|| format!("Failed to merge metadata key {key}"))?;
         }
-
         Ok(())
     }
 
     /// Parse two JSON arrays of strings and return their sorted union as JSON.
     fn union_json_arrays(a: &str, b: &str) -> Result<String> {
-        let mut set: HashSet<String> = HashSet::new();
-
-        if let Ok(arr) = serde_json::from_str::<Vec<String>>(a) {
-            set.extend(arr);
-        }
-        if let Ok(arr) = serde_json::from_str::<Vec<String>>(b) {
-            set.extend(arr);
-        }
+        let mut set: HashSet<String> = serde_json::from_str(a)?;
+        set.extend(serde_json::from_str::<Vec<String>>(b)?);
 
         let mut merged: Vec<String> = set.into_iter().collect();
         merged.sort();
         Ok(serde_json::to_string(&merged)?)
     }
 
-    fn import_baseline_from_internal(&mut self, source_db_path: &str) -> Result<ImportResult> {
-        // Verify source file exists
-        if !Path::new(source_db_path).exists() {
+    /// Keep fingerprints, metadata and dependencies in one snapshot. The
+    /// transaction must finish before DETACH, even if a source table is invalid.
+    fn with_source_db(
+        &mut self,
+        source_db_path: &str,
+        copy: impl FnOnce(&Connection) -> Result<ImportResult>,
+    ) -> Result<ImportResult> {
+        if !Path::new(source_db_path).is_file() {
             anyhow::bail!("Source database does not exist: {}", source_db_path);
         }
-
-        let conn = self.conn.write();
-
-        // Attach the source database
-        conn.execute("ATTACH DATABASE ?1 AS source_db", params![source_db_path])
+        let mut conn = self.conn.write();
+        conn.execute("ATTACH DATABASE ?1 AS source_db", [source_db_path])
             .with_context(|| format!("Failed to attach source database: {}", source_db_path))?;
+        let result = (|| {
+            let tx = conn.transaction()?;
+            let counts = copy(&tx)?;
+            tx.commit()?;
+            Ok(counts)
+        })();
+        self.cache.clear();
+        conn.execute("DETACH DATABASE source_db", [])
+            .context("Failed to detach source database")?;
+        result
+    }
 
-        // Clear existing data and bulk-copy from source
-        let result = (|| -> Result<ImportResult> {
-            conn.execute("DELETE FROM baseline_fp", [])
-                .context("Failed to clear existing baselines")?;
-
+    fn import_baseline_from_internal(&mut self, source_db_path: &str) -> Result<ImportResult> {
+        self.with_source_db(source_db_path, |conn| {
+            // Older snapshots can lack test execution data. Never retain the
+            // previous snapshot's dependencies or metadata in that case.
+            conn.execute_batch(
+                "DELETE FROM baseline_fp;
+                 DELETE FROM metadata;
+                 DELETE FROM test_execution_file_fp;
+                 DELETE FROM test_execution;
+                 DELETE FROM file_fp;
+                 DELETE FROM environment;",
+            )?;
             let baseline_count = conn
                 .execute(
                     "INSERT INTO baseline_fp (filename, method_checksums, mtime, fsha, created_at)
@@ -832,26 +885,17 @@ impl PytestDiffDatabase {
                 )
                 .context("Failed to copy baselines from source")?;
 
-            // Also copy metadata rows from source (e.g. baseline_commit SHA)
-            conn.execute(
-                "INSERT OR REPLACE INTO metadata (dataid, data)
-                 SELECT dataid, data FROM source_db.metadata",
-                [],
-            )
-            .context("Failed to copy metadata from source")?;
+            if Self::source_table_exists(conn, "metadata")? {
+                conn.execute(
+                    "INSERT INTO metadata (dataid, data)
+                     SELECT dataid, data FROM source_db.metadata",
+                    [],
+                )
+                .context("Failed to copy metadata from source")?;
+            }
 
             // Copy test execution data if source has those tables (backward compat)
-            let test_execution_count = if Self::source_table_exists(&conn, "test_execution")? {
-                // Delete existing test execution data (in FK order)
-                conn.execute("DELETE FROM test_execution_file_fp", [])
-                    .context("Failed to clear test_execution_file_fp")?;
-                conn.execute("DELETE FROM test_execution", [])
-                    .context("Failed to clear test_execution")?;
-                conn.execute("DELETE FROM file_fp", [])
-                    .context("Failed to clear file_fp")?;
-                conn.execute("DELETE FROM environment", [])
-                    .context("Failed to clear environment")?;
-
+            let test_execution_count = if Self::source_table_exists(conn, "test_execution")? {
                 // Copy source IDs directly (no collision since we cleared everything)
                 conn.execute(
                         "INSERT INTO environment (id, environment_name, system_packages, python_version)
@@ -895,36 +939,77 @@ impl PytestDiffDatabase {
                 baseline_count,
                 test_execution_count,
             })
-        })();
+        })
+    }
 
-        // Always detach, even if the copy failed
-        conn.execute("DETACH DATABASE source_db", [])
-            .context("Failed to detach source database")?;
+    /// Validate the two snapshots and return their common revision, if known.
+    fn checked_merge_commit(conn: &Connection, source_has_metadata: bool) -> Result<String> {
+        let metadata = |key: &str| -> Result<(Option<String>, Option<String>)> {
+            let current = conn
+                .query_row("SELECT data FROM metadata WHERE dataid = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let incoming = if source_has_metadata {
+                conn.query_row(
+                    "SELECT data FROM source_db.metadata WHERE dataid = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Ok((current, incoming))
+        };
 
-        // Invalidate cached environment ID since we replaced all environments
-        drop(conn);
-        {
-            let mut cached_id = self.current_environment_id.write();
-            *cached_id = None;
+        let (current, incoming) = metadata("baseline_format")?;
+        anyhow::ensure!(
+            current.as_deref() != Some("building") && incoming.as_deref() != Some("building"),
+            "Cannot merge a baseline that is still building"
+        );
+        let empty: bool = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM metadata) AND NOT EXISTS(SELECT 1 FROM baseline_fp)
+             AND NOT EXISTS(SELECT 1 FROM test_execution)",
+            [],
+            |r| r.get(0),
+        )?;
+        let (commit, incoming_commit) = metadata("baseline_commit")?;
+        if empty {
+            return Ok(incoming_commit.unwrap_or_default());
         }
+        anyhow::ensure!(
+            current == incoming,
+            "Incompatible baseline formats: {current:?} and {incoming:?}"
+        );
+        let (python, incoming_python) = metadata("baseline_python")?;
+        anyhow::ensure!(python == incoming_python, "Incompatible Python versions");
+        let (watch, incoming_watch) = metadata("watch_digest")?;
+        anyhow::ensure!(watch == incoming_watch, "Incompatible watch_digest values");
 
-        result
+        // Legacy snapshots without a revision supported replacing a single file.
+        // For sharded snapshots a replacement would silently invalidate dependencies.
+        let common = commit
+            .filter(|value| Some(value) == incoming_commit.as_ref())
+            .unwrap_or_default();
+        if current.is_some() || !common.is_empty() {
+            let conflict: Option<String> = conn.query_row(
+                "SELECT src.filename FROM source_db.baseline_fp src
+                 JOIN baseline_fp dst USING (filename)
+                 WHERE src.fsha != dst.fsha OR src.method_checksums != dst.method_checksums LIMIT 1",
+                [], |r| r.get(0),
+            ).optional()?;
+            if let Some(filename) = conflict {
+                anyhow::bail!("Conflicting baseline fingerprints for {filename}");
+            }
+        }
+        Ok(common)
     }
 
     fn merge_baseline_from_internal(&mut self, source_db_path: &str) -> Result<ImportResult> {
-        // Verify source file exists
-        if !Path::new(source_db_path).exists() {
-            anyhow::bail!("Source database does not exist: {}", source_db_path);
-        }
-
-        let conn = self.conn.write();
-
-        // Attach the source database
-        conn.execute("ATTACH DATABASE ?1 AS source_db", params![source_db_path])
-            .with_context(|| format!("Failed to attach source database: {}", source_db_path))?;
-
-        // Merge baselines using INSERT OR REPLACE (does NOT clear existing baselines)
-        let result = (|| -> Result<ImportResult> {
+        self.with_source_db(source_db_path, |conn| {
+            let source_has_metadata = Self::source_table_exists(conn, "metadata")?;
+            let commit = Self::checked_merge_commit(conn, source_has_metadata)?;
             let baseline_count = conn
                 .execute(
                     "INSERT OR REPLACE INTO baseline_fp (filename, method_checksums, mtime, fsha, created_at)
@@ -934,157 +1019,107 @@ impl PytestDiffDatabase {
                 )
                 .context("Failed to merge baselines from source")?;
 
-            // Merge metadata: union baseline_scope JSON arrays, replace everything else
-            Self::merge_metadata(&conn)?;
+            if source_has_metadata {
+                Self::merge_metadata(conn)?;
+            }
+            // A shard's invocation cannot describe the aggregate collection.
+            conn.execute("DELETE FROM metadata WHERE dataid = 'baseline_request'", [])?;
+            // Keep an explicit empty revision for mixed or unversioned inputs.
+            // A later merge must not assign a revision to the entire aggregate.
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata (dataid, data) VALUES ('baseline_commit', ?1)",
+                [commit],
+            )?;
 
             // Merge test execution data if source has those tables (backward compat)
-            let test_execution_count = if Self::source_table_exists(&conn, "test_execution")? {
-                // Disable FK checks for bulk insert performance; we handle
-                // referential integrity manually via explicit deletes below.
-                // Must be set outside a transaction to take effect.
-                conn.execute_batch("PRAGMA foreign_keys=OFF")
-                    .context("Failed to disable foreign keys")?;
+            let test_execution_count = if Self::source_table_exists(conn, "test_execution")? {
+                // 1. Merge environments (natural key: name+packages+version)
+                conn.execute(
+                    "INSERT OR IGNORE INTO environment (environment_name, system_packages, python_version)
+                     SELECT environment_name, system_packages, python_version
+                     FROM source_db.environment",
+                    [],
+                )
+                .context("Failed to merge environment from source")?;
 
-                conn.execute_batch("BEGIN")
-                    .context("Failed to begin merge transaction")?;
+                // 2. Merge file fingerprints (natural key: filename+fsha+checksums)
+                conn.execute(
+                    "INSERT OR IGNORE INTO file_fp (filename, method_checksums, mtime, fsha)
+                     SELECT filename, method_checksums, mtime, fsha
+                     FROM source_db.file_fp",
+                    [],
+                )
+                .context("Failed to merge file_fp from source")?;
 
-                let te_result = (|| -> Result<usize> {
-                    // 1. Merge environments (natural key: name+packages+version)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO environment (environment_name, system_packages, python_version)
-                         SELECT environment_name, system_packages, python_version
-                         FROM source_db.environment",
+                // 3. Build temp ID mapping tables for efficient cross-DB remapping
+                conn.execute_batch(
+                    "CREATE TEMP TABLE _env_map AS
+                     SELECT se.id AS src, e.id AS dst
+                     FROM source_db.environment se
+                     JOIN environment e ON e.environment_name = se.environment_name
+                         AND e.system_packages = se.system_packages
+                         AND e.python_version = se.python_version;
+
+                     CREATE TEMP TABLE _fp_map AS
+                     SELECT sfp.id AS src, fp.id AS dst
+                     FROM source_db.file_fp sfp
+                     JOIN file_fp fp ON fp.filename = sfp.filename
+                         AND fp.fsha = sfp.fsha
+                         AND fp.method_checksums = sfp.method_checksums;
+
+                     CREATE INDEX _fp_map_src ON _fp_map(src)",
+                )
+                .context("Failed to create ID mapping tables")?;
+
+                // Cascade removes dependency links for replaced executions only.
+                conn.execute(
+                    "DELETE FROM test_execution WHERE (test_name, environment_id) IN (
+                         SELECT ste.test_name, em.dst FROM source_db.test_execution ste
+                         JOIN _env_map em ON ste.environment_id = em.src)",
+                    [],
+                )?;
+                // 4. Compute ID offset so source test_execution IDs can be
+                //    remapped via simple arithmetic (avoids building _te_map)
+                let offset: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(id), 0) FROM test_execution",
                         [],
+                        |row| row.get(0),
                     )
-                    .context("Failed to merge environment from source")?;
+                    .context("Failed to get test_execution ID offset")?;
 
-                    // 2. Merge file fingerprints (natural key: filename+fsha+checksums)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO file_fp (filename, method_checksums, mtime, fsha)
-                         SELECT filename, method_checksums, mtime, fsha
-                         FROM source_db.file_fp",
-                        [],
-                    )
-                    .context("Failed to merge file_fp from source")?;
-
-                    // 3. Manual cascade: delete junction rows then test executions
-                    //    (FK triggers are off, so CASCADE won't fire automatically)
-                    conn.execute(
-                        "DELETE FROM test_execution_file_fp
-                         WHERE test_execution_id IN (
-                             SELECT id FROM test_execution
-                             WHERE test_name IN (SELECT test_name FROM source_db.test_execution))",
-                        [],
-                    )
-                    .context("Failed to delete stale junction rows")?;
-
-                    conn.execute(
-                        "DELETE FROM test_execution
-                         WHERE test_name IN (SELECT test_name FROM source_db.test_execution)",
-                        [],
-                    )
-                    .context("Failed to delete stale test executions")?;
-
-                    // 4. Build temp ID mapping tables for efficient cross-DB remapping
-                    conn.execute_batch(
-                        "CREATE TEMP TABLE _env_map AS
-                         SELECT se.id AS src, e.id AS dst
-                         FROM source_db.environment se
-                         JOIN environment e ON e.environment_name = se.environment_name
-                             AND e.system_packages = se.system_packages
-                             AND e.python_version = se.python_version;
-
-                         CREATE TEMP TABLE _fp_map AS
-                         SELECT sfp.id AS src, fp.id AS dst
-                         FROM source_db.file_fp sfp
-                         JOIN file_fp fp ON fp.filename = sfp.filename
-                             AND fp.fsha = sfp.fsha
-                             AND fp.method_checksums = sfp.method_checksums;
-
-                         CREATE INDEX _fp_map_src ON _fp_map(src)",
-                    )
-                    .context("Failed to create ID mapping tables")?;
-
-                    // 5. Compute ID offset so source test_execution IDs can be
-                    //    remapped via simple arithmetic (avoids building _te_map)
-                    let offset: i64 = conn
-                        .query_row(
-                            "SELECT COALESCE(MAX(id), 0) FROM test_execution",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .context("Failed to get test_execution ID offset")?;
-
-                    // 6. Insert test executions with explicit remapped IDs
-                    let te_count = conn
-                        .execute(
-                            "INSERT INTO test_execution (id, environment_id, test_name, duration, failed, forced)
-                             SELECT ste.id + ?1, em.dst, ste.test_name, ste.duration, ste.failed, ste.forced
-                             FROM source_db.test_execution ste
-                             JOIN _env_map em ON ste.environment_id = em.src",
-                            params![offset],
-                        )
-                        .context("Failed to merge test_execution from source")?;
-
-                    // 7. Insert junction rows: offset arithmetic for test_execution_id,
-                    //    _fp_map lookup for fingerprint_id (single 2-table join)
-                    conn.execute(
-                        "INSERT INTO test_execution_file_fp (test_execution_id, fingerprint_id)
-                         SELECT steff.test_execution_id + ?1, fpm.dst
-                         FROM source_db.test_execution_file_fp steff
-                         JOIN _fp_map fpm ON steff.fingerprint_id = fpm.src",
+                // 5. Insert test executions with explicit remapped IDs
+                let te_count = conn
+                    .execute(
+                        "INSERT INTO test_execution (id, environment_id, test_name, duration, failed, forced)
+                         SELECT ste.id + ?1, em.dst, ste.test_name, ste.duration, ste.failed, ste.forced
+                         FROM source_db.test_execution ste
+                         JOIN _env_map em ON ste.environment_id = em.src",
                         params![offset],
                     )
-                    .context("Failed to merge test_execution_file_fp from source")?;
+                    .context("Failed to merge test_execution from source")?;
 
-                    Ok(te_count)
-                })();
+                // 6. Insert junction rows: offset arithmetic for test_execution_id,
+                //    _fp_map lookup for fingerprint_id (single 2-table join)
+                conn.execute(
+                    "INSERT INTO test_execution_file_fp (test_execution_id, fingerprint_id)
+                     SELECT steff.test_execution_id + ?1, fpm.dst
+                     FROM source_db.test_execution_file_fp steff
+                     JOIN _fp_map fpm ON steff.fingerprint_id = fpm.src",
+                    params![offset],
+                )
+                .context("Failed to merge test_execution_file_fp from source")?;
 
-                // Always clean up temp tables and handle transaction
-                let _ = conn.execute_batch(
-                    "DROP TABLE IF EXISTS _env_map;
-                     DROP TABLE IF EXISTS _fp_map",
-                );
-
-                let count = match te_result {
-                    Ok(count) => {
-                        conn.execute_batch("COMMIT")
-                            .context("Failed to commit merge transaction")?;
-                        count
-                    }
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(e);
-                    }
-                };
-
-                // Re-enable FK checks
-                conn.execute_batch("PRAGMA foreign_keys=ON")
-                    .context("Failed to re-enable foreign keys")?;
-
-                count
+                conn.execute_batch("DROP TABLE _env_map; DROP TABLE _fp_map;")?;
+                te_count
             } else {
                 0
             };
-
             Ok(ImportResult {
                 baseline_count,
                 test_execution_count,
             })
-        })();
-
-        // Always detach, even if the merge failed
-        conn.execute("DETACH DATABASE source_db", [])
-            .context("Failed to detach source database")?;
-
-        // Invalidate cached environment ID since we may have added environments
-        drop(conn);
-        {
-            let mut cached_id = self.current_environment_id.write();
-            *cached_id = None;
-        }
-
-        result
+        })
     }
 
     fn get_external_metadata_internal(
@@ -1222,8 +1257,7 @@ impl PytestDiffDatabase {
                     },
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         Ok(fingerprints)
     }
@@ -1236,9 +1270,8 @@ fn serialize_checksums(checksums: &[i32]) -> Vec<u8> {
 
 /// Deserialize checksums from blob to Vec<i32>
 fn deserialize_checksums(blob: &[u8]) -> Vec<i32> {
-    blob.chunks_exact(4)
-        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
+    let (chunks, _) = blob.as_chunks::<4>();
+    chunks.iter().copied().map(i32::from_le_bytes).collect()
 }
 
 #[cfg(test)]
@@ -1783,13 +1816,16 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_unions_baseline_scope_metadata() {
+    fn test_merge_unions_baseline_scope_and_collected_nodeids() {
         // Source 1: scope = ["tests/integration/oh"]
         let source1_file = NamedTempFile::new().unwrap();
         let mut source1_db =
             PytestDiffDatabase::new_internal(source1_file.path().to_str().unwrap()).unwrap();
         source1_db
             .set_metadata_internal("baseline_scope", r#"["tests/integration/oh"]"#)
+            .unwrap();
+        source1_db
+            .set_metadata_internal("baseline_collected_nodeids", r#"["a.py::test_a"]"#)
             .unwrap();
         source1_db
             .save_baseline_fingerprint_internal(Fingerprint {
@@ -1813,6 +1849,9 @@ mod tests {
             )
             .unwrap();
         source2_db
+            .set_metadata_internal("baseline_collected_nodeids", r#"["b.py::test_b"]"#)
+            .unwrap();
+        source2_db
             .save_baseline_fingerprint_internal(Fingerprint {
                 filename: "b.py".to_string(),
                 checksums: vec![2],
@@ -1834,6 +1873,12 @@ mod tests {
         target_db
             .merge_baseline_from_internal(source2_file.path().to_str().unwrap())
             .unwrap();
+
+        let collected = target_db
+            .get_metadata_internal("baseline_collected_nodeids")
+            .unwrap()
+            .unwrap();
+        assert_eq!(collected, r#"["a.py::test_a","b.py::test_b"]"#);
 
         // baseline_scope should be the union of both, sorted
         let scope = target_db

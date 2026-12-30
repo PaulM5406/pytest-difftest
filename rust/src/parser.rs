@@ -6,8 +6,13 @@
 use anyhow::Result;
 use crc32fast::Hasher;
 use pyo3::prelude::*;
-use rustpython_parser::{ast, Parse};
+use rustpython_parser::{
+    ast::{self, Ranged},
+    text_size::TextSize,
+    Parse,
+};
 use rustpython_parser_core::source_code::RandomLocator;
+use std::collections::HashMap;
 
 use crate::types::Block;
 
@@ -33,125 +38,100 @@ pub fn parse_module(source: &str) -> PyResult<Vec<Block>> {
     Ok(blocks)
 }
 
-/// Extract module-level skeleton (excludes function/class bodies)
-///
-/// This creates a simplified version of the source that includes:
-/// - Imports
-/// - Module docstrings
-/// - Module-level constants/assignments
-/// - Function/class signatures (but not their bodies)
-///
-/// This ensures the module checksum only changes when module-level code changes,
-/// not when individual function implementations change.
-fn extract_module_skeleton(
-    source: &str,
-    parsed: &[ast::Stmt],
-    locator: &mut RandomLocator,
-) -> Result<String> {
-    use ast::Ranged;
-
-    let source_lines: Vec<&str> = source.lines().collect();
-    let mut skeleton_parts = Vec::new();
-
-    for stmt in parsed {
-        match stmt {
-            // Function, async function, and class definitions: include signature only
-            ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) | ast::Stmt::ClassDef(_) => {
-                let start = get_line_number(locator, stmt.start());
-                let end = get_line_number(locator, stmt.end());
-
-                if start <= source_lines.len() {
-                    let def_lines = extract_signature_lines(&source_lines, start, end);
-                    skeleton_parts.push(def_lines.join("\n"));
-                }
-            }
-
-            // All other statements: include completely
-            // This includes: imports, assignments, expressions, etc.
-            _ => {
-                let start = get_line_number(locator, stmt.start());
-                let end = get_line_number(locator, stmt.end());
-
-                if start <= source_lines.len() {
-                    let stmt_source = extract_source_lines(source, start, end)?;
-                    skeleton_parts.push(stmt_source);
-                }
-            }
-        }
-    }
-
-    Ok(skeleton_parts.join("\n"))
+/// Only code evaluated while importing a module belongs in its checksum.
+/// The AST marks where a body starts, even for one-line definitions and
+/// signatures containing strings, brackets or comments.
+#[derive(Default)]
+struct ImportCode<'a> {
+    hash: Hasher,
+    references: Vec<&'a str>,
+    functions: HashMap<&'a str, Vec<&'a str>>,
 }
 
-/// Strip a trailing comment from a line of Python code.
-///
-/// Scans the line tracking string literal state (`'`, `"`) and returns the
-/// slice before the first `#` that is not inside a string literal.
-fn strip_trailing_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'\\' && (in_single || in_double) {
-            // Skip escaped character inside a string
-            i += 2;
-            continue;
-        }
-        if ch == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == b'"' && !in_single {
-            in_double = !in_double;
-        } else if ch == b'#' && !in_single && !in_double {
-            return line[..i].trim_end();
-        }
-        i += 1;
+impl<'a> ImportCode<'a> {
+    fn record(&mut self, text: &'a str) {
+        self.hash.update(text.as_bytes());
+        self.hash.update(&[0]);
     }
-    line
-}
 
-/// Extract signature lines for a function/class definition
-///
-/// Handles multi-line signatures by tracking parenthesis/bracket depth
-/// and stopping after the line that contains the final `:` at depth 0.
-fn extract_signature_lines<'a>(source_lines: &[&'a str], start: usize, end: usize) -> Vec<&'a str> {
-    let mut def_lines = Vec::new();
-    let range_end = end.min(source_lines.len());
+    fn references_in(&mut self, text: &'a str) {
+        // Over-approximate references, including aliases and names in f-strings.
+        self.references.extend(
+            text.split(|c: char| c != '_' && !c.is_alphanumeric())
+                .filter(|s| !s.is_empty()),
+        );
+    }
 
-    // Track nesting depth for parentheses, brackets, braces
-    let mut paren_depth: i32 = 0;
-    let mut bracket_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
-
-    for line in &source_lines[(start - 1)..range_end] {
-        def_lines.push(*line);
-
-        // Update depth counts
-        for ch in line.chars() {
-            match ch {
-                '(' => paren_depth += 1,
-                ')' => paren_depth = paren_depth.saturating_sub(1),
-                '[' => bracket_depth += 1,
-                ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                '{' => brace_depth += 1,
-                '}' => brace_depth = brace_depth.saturating_sub(1),
-                _ => {}
+    fn visit(&mut self, source: &'a str, statements: &'a [ast::Stmt], owner: Option<&'a str>) {
+        for stmt in statements {
+            let (name, decorators, body) = match stmt {
+                ast::Stmt::FunctionDef(f) => (&f.name, &f.decorator_list, &f.body),
+                ast::Stmt::AsyncFunctionDef(f) => (&f.name, &f.decorator_list, &f.body),
+                ast::Stmt::ClassDef(c) => (&c.name, &c.decorator_list, &c.body),
+                _ => {
+                    let text = &source[stmt.range()];
+                    self.record(text);
+                    self.references_in(text);
+                    continue;
+                }
+            };
+            let start = definition_start(stmt, decorators);
+            let header = &source[usize::from(start)..usize::from(body[0].start())];
+            self.record(header.trim_end());
+            self.references_in(&source[usize::from(start)..usize::from(stmt.start())]);
+            let signature = &source[usize::from(stmt.start())..usize::from(body[0].start())];
+            if let Some((_, params)) = signature.split_once('(') {
+                self.references_in(params);
+            }
+            if matches!(stmt, ast::Stmt::ClassDef(_)) {
+                self.visit(source, body, Some(name.as_str()));
+                self.record("<end class>");
+            } else {
+                let text = &source[stmt.range()];
+                self.functions.entry(name.as_str()).or_default().push(text);
+                // A cache hit bypasses the function body. Only the first
+                // consumer sees coverage for this computation and its helpers.
+                if has_cache_decorator(source, decorators) {
+                    self.references.push(name.as_str());
+                }
+                // An import-time Order() calls its constructors implicitly.
+                if let (Some(class), "__new__" | "__init__" | "__post_init__") =
+                    (owner, name.as_str())
+                {
+                    self.functions.entry(class).or_default().push(text);
+                }
             }
         }
-
-        // Stop after the line with the colon when at depth 0
-        // This handles both simple `def foo():` and complex multi-line signatures
-        // Strip trailing comments first to avoid false positives like `@deco  # TODO:`
-        let trimmed = line.trim_end();
-        let code_part = strip_trailing_comment(trimmed);
-        if code_part.ends_with(':') && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-            break;
-        }
     }
 
-    def_lines
+    fn checksum(mut self) -> i32 {
+        // Coverage starts too late for calls such as LIMIT = load_limit().
+        // Follow references to local helpers as well. Remove each function
+        // once, so mutually recursive helpers cannot cause a loop.
+        while let Some(name) = self.references.pop() {
+            if let Some(definitions) = self.functions.remove(name) {
+                for text in definitions {
+                    self.record(text);
+                    self.references_in(text);
+                }
+            }
+        }
+        self.hash.finalize() as i32
+    }
+}
+
+fn has_cache_decorator(source: &str, decorators: &[ast::Expr]) -> bool {
+    decorators.iter().any(|decorator| {
+        source[decorator.range()]
+            .split(|c: char| c != '_' && !c.is_alphanumeric())
+            .any(|token| matches!(token, "cache" | "lru_cache" | "cached_property"))
+    })
+}
+
+fn definition_start(stmt: &ast::Stmt, decorators: &[ast::Expr]) -> TextSize {
+    decorators
+        .first()
+        .map_or_else(|| stmt.start(), |d| d.start())
 }
 
 /// Internal implementation that returns anyhow::Result
@@ -170,10 +150,20 @@ pub(crate) fn parse_module_internal(source: &str) -> Result<Vec<Block>> {
 
     let mut blocks = Vec::new();
 
-    // Add module-level block (skeleton only - excludes function/class bodies)
-    // This ensures that changing a function body doesn't invalidate the module checksum
-    let module_skeleton = extract_module_skeleton(source, &parsed, &mut locator)?;
-    let module_checksum = calculate_checksum(&module_skeleton);
+    // Keep block zero for code that can run before test coverage starts.
+    let mut import_code = ImportCode::default();
+    // Python interprets an encoding declaration on the first two lines
+    // before parsing the module. The AST alone discards these comments.
+    for (index, line) in source.lines().take(2).enumerate() {
+        if line.trim_start().starts_with('#')
+            && (line.contains("coding:") || line.contains("coding="))
+        {
+            import_code.hash.update(&[index as u8]);
+            import_code.record(line);
+        }
+    }
+    import_code.visit(source, &parsed, None);
+    let module_checksum = import_code.checksum();
     let line_count = source.lines().count();
     blocks.push(Block {
         start_line: 1,
@@ -182,6 +172,7 @@ pub(crate) fn parse_module_internal(source: &str) -> Result<Vec<Block>> {
         name: "<module>".to_string(),
         block_type: "module".to_string(),
         body_start_line: 1,
+        cached: false,
     });
 
     // Extract blocks from AST
@@ -218,18 +209,12 @@ fn extract_callable_block(
     blocks: &mut Vec<Block>,
     locator: &mut RandomLocator,
 ) -> Result<()> {
-    use ast::Ranged;
-
     let def_line = get_line_number(locator, stmt.start());
     // Include decorators in start_line so the checksum covers them
-    let start = decorator_list
-        .first()
-        .map(|d| get_line_number(locator, d.start()))
-        .unwrap_or(def_line);
+    let offset = definition_start(stmt, decorator_list);
+    let start = get_line_number(locator, offset);
     let end = get_line_number(locator, stmt.end());
-
-    let block_source = extract_source_lines(source, start, end)?;
-    let checksum = calculate_checksum(&block_source);
+    let checksum = calculate_checksum(&source[usize::from(offset)..usize::from(stmt.end())]);
 
     // body_start_line = first line of the function body (skipping decorators + def)
     let body_start_line = body
@@ -244,6 +229,7 @@ fn extract_callable_block(
         name: name.to_string(),
         block_type: block_type.to_string(),
         body_start_line,
+        cached: has_cache_decorator(source, decorator_list),
     });
 
     // Extract nested blocks
@@ -258,8 +244,6 @@ fn extract_block_from_statement(
     blocks: &mut Vec<Block>,
     locator: &mut RandomLocator,
 ) -> Result<()> {
-    use ast::Ranged; // Import trait to use range() method
-
     match stmt {
         ast::Stmt::FunctionDef(func_def) => {
             extract_callable_block(
@@ -287,15 +271,14 @@ fn extract_block_from_statement(
         }
         ast::Stmt::ClassDef(class_def) => {
             let def_line = get_line_number(locator, stmt.start());
-            let start = class_def
-                .decorator_list
-                .first()
-                .map(|d| get_line_number(locator, d.start()))
-                .unwrap_or(def_line);
+            let offset = definition_start(stmt, &class_def.decorator_list);
+            let start = get_line_number(locator, offset);
             let end = get_line_number(locator, stmt.end());
 
-            let block_source = extract_source_lines(source, start, end)?;
-            let checksum = calculate_checksum(&block_source);
+            // Changing one method must not invalidate every sibling method.
+            // Class attributes are already part of the module checksum.
+            let header = &source[usize::from(offset)..usize::from(class_def.body[0].start())];
+            let checksum = calculate_checksum(header.trim_end());
 
             // Class body IS executed at import time, so body_start_line = class def
             // line (skip decorators only, keep the `class` line).
@@ -306,9 +289,17 @@ fn extract_block_from_statement(
                 name: class_def.name.to_string(),
                 block_type: "class".to_string(),
                 body_start_line: def_line,
+                cached: false,
             });
 
+            let first_member = blocks.len();
             extract_blocks_from_statements(&class_def.body, source, blocks, locator)?;
+            // Identical method bodies in different classes need distinct keys.
+            for member in &mut blocks[first_member..] {
+                let mut hasher = Hasher::new_with_initial(checksum as u32);
+                hasher.update(&member.checksum.to_le_bytes());
+                member.checksum = hasher.finalize() as i32;
+            }
         }
         // Handle other statement types that may contain nested blocks
         ast::Stmt::If(if_stmt) => {
@@ -350,19 +341,6 @@ fn get_line_number(
 ) -> usize {
     let location = locator.locate(offset);
     location.row.get() as usize // Convert OneIndexed u32 to usize
-}
-
-/// Extract source lines from start to end (inclusive, 1-indexed)
-fn extract_source_lines(source: &str, start: usize, end: usize) -> Result<String> {
-    let lines: Vec<&str> = source.lines().collect();
-
-    if start < 1 || start > lines.len() {
-        anyhow::bail!("Start line {} out of range (1-{})", start, lines.len());
-    }
-
-    let end = end.min(lines.len());
-
-    Ok(lines[(start - 1)..end].join("\n"))
 }
 
 /// Calculate CRC32 checksum for a string
@@ -489,29 +467,18 @@ def foo(
     }
 
     #[test]
-    fn test_extract_signature_with_comment_colon() {
-        // Directly test that extract_signature_lines doesn't stop at a comment colon
-        let lines = vec!["def foo(", "    a,  # note:", "    b,", "):", "    pass"];
-        let sig = extract_signature_lines(&lines, 1, 5);
-        // Should include lines up to `):`
-        assert_eq!(sig.len(), 4);
-        assert_eq!(sig[3], "):");
-    }
-
-    #[test]
-    fn test_strip_trailing_comment() {
-        assert_eq!(strip_trailing_comment("code  # comment"), "code");
-        assert_eq!(strip_trailing_comment("no comment"), "no comment");
-        assert_eq!(
-            strip_trailing_comment("'#' not a comment"),
-            "'#' not a comment"
-        );
-        assert_eq!(
-            strip_trailing_comment("\"#\" not a comment"),
-            "\"#\" not a comment"
-        );
-        assert_eq!(strip_trailing_comment("x = 1  # TODO:"), "x = 1");
-        assert_eq!(strip_trailing_comment("@deco  # note:"), "@deco");
+    fn test_body_edits_preserve_the_module_signature() {
+        for source in [
+            "def foo(): return 17",
+            "def foo(\n    a,  # note: (\n    b,\n):\n    return 17",
+            "def foo(x='(:#'):  # note:\n    return 17",
+            "async def foo(x='🙂'):\n    return 17",
+        ] {
+            let old = parse_module_internal(source).unwrap();
+            let new = parse_module_internal(&source.replace("17", "18")).unwrap();
+            assert_eq!(old[0].checksum, new[0].checksum);
+            assert_ne!(old[1].checksum, new[1].checksum);
+        }
     }
 
     #[test]

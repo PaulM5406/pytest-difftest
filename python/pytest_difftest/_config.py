@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,31 @@ def get_workerinput(config: pytest.Config) -> dict[str, Any]:
     Returns empty dict if not running as xdist worker.
     """
     return getattr(config, "workerinput", {})
+
+
+def database_path(config: pytest.Config) -> Path:
+    """Keep local and downloaded references in the active pytest cache."""
+    try:
+        cache = config.getini("cache_dir")
+    except ValueError:  # -p no:cacheprovider
+        cache = ".pytest_cache"
+    folder = Path(os.path.expandvars(cache)).expanduser()
+    return config.rootpath / folder / "pytest-difftest" / "pytest_difftest.db"
+
+
+def remote_location(config: pytest.Config, url: str | None) -> tuple[str | None, str]:
+    """Resolve the same remote before and after pytest loads conftests."""
+    import pytest
+
+    from pytest_difftest._storage_ops import parse_remote_url
+
+    url = url or config.getini("diff_remote_url") or None
+    key = config.getini("diff_remote_key") or "baseline.db"
+    if url and url.endswith("/"):
+        raise pytest.UsageError("--diff-remote requires a single file URL")
+    if url and key == "baseline.db":
+        return parse_remote_url(url)
+    return url, key
 
 
 def get_config_value(config: pytest.Config, cli_name: str, ini_name: str, default: int) -> int:
@@ -69,7 +95,7 @@ def get_scope_paths(config: pytest.Config) -> list[str]:
         file_path = arg.split("::")[0]
         path = Path(file_path)
         if not path.is_absolute():
-            path = get_rootdir(config) / path
+            path = config.invocation_params.dir / path
 
         try:
             resolved = path.resolve(strict=False)

@@ -9,6 +9,11 @@ import logging
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
+
+from pytest_difftest.storage import get_storage
+from pytest_difftest.storage.base import file_version
+from pytest_difftest.storage.local import LocalStorage
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -25,27 +30,30 @@ def parse_remote_url(url: str) -> tuple[str, str]:
         return (url, "")
     parts = url.rsplit("/", 1)
     if len(parts) == 2:
-        return (parts[0] + "/", parts[1])
+        key = unquote(parts[1]) if url.startswith("file://") else parts[1]
+        return (parts[0] + "/", key)
     return (url, "")
 
 
-def download_remote_databases(remote_url: str, dest_dir: Path) -> list[Path]:
-    """Download all .db files from a remote prefix to *dest_dir*.
+def download_remote_databases(
+    remote_url: str, dest_dir: Path, *, exclude: Path | str | None = None
+) -> list[Path]:
+    """Download a single remote object or all databases under an explicit prefix."""
+    base_url, key = parse_remote_url(remote_url)
+    storage = init_storage(None, base_url)
+    if not key:
+        # Compare full keys before staging, since shards can share a filename.
+        exclude_key = None
+        if isinstance(storage, LocalStorage):
+            if isinstance(exclude, Path) and exclude.is_relative_to(storage.root):
+                exclude_key = str(exclude.relative_to(storage.root))
+        elif isinstance(exclude, str) and exclude.startswith(base_url):
+            exclude_key = exclude.removeprefix(base_url)
+        return storage.download_all(dest_dir, exclude_key=exclude_key)
 
-    *remote_url* must be a prefix URL (ending with ``/``).
-    Returns the list of downloaded file paths.
-    """
-    from pytest_difftest.storage import get_storage
-
-    base_url, _ = parse_remote_url(remote_url)
-    storage = get_storage(base_url)
-    if storage is None:
-        raise ValueError(f"Unsupported remote URL scheme: {remote_url}")
-
-    # The prefix is everything after the scheme+bucket in the base_url.
-    # For storage backends, we pass an empty prefix since the base_url
-    # already includes the full prefix path.
-    return storage.download_all(dest_dir)
+    path = dest_dir / "input.db"
+    storage.download(key, path)
+    return [path]
 
 
 def init_storage(
@@ -56,17 +64,17 @@ def init_storage(
 
     Returns the storage object (possibly newly created), or None.
     """
-    if storage is not None or not remote_url:
+    if not remote_url or (storage is not None and storage.url == remote_url):
         return storage
-    try:
-        from pytest_difftest.storage import get_storage
-
-        storage = get_storage(remote_url)
-        if storage is None:
-            logger.warning("⚠ pytest-difftest: Unsupported remote URL scheme: %s", remote_url)
-    except Exception as e:
-        logger.warning("⚠ pytest-difftest: Failed to initialize remote storage: %s", e)
+    storage = get_storage(remote_url)
+    if storage is None:
+        raise ValueError(f"Unsupported remote URL scheme: {remote_url}")
     return storage
+
+
+def check_expected_commit(actual: str | None, expected: str | None) -> None:
+    if expected is not None and (not expected or actual != expected):
+        raise ValueError(f"Baseline commit {actual or '<missing>'}, expected {expected}")
 
 
 def download_and_import_baseline(
@@ -77,6 +85,8 @@ def download_and_import_baseline(
     db_path: Path,
     rootdir: str,
     log: Any,
+    *,
+    expected_commit: str | None = None,
 ) -> Any:
     """Download a single remote baseline DB and import via ATTACH.
 
@@ -88,7 +98,9 @@ def download_and_import_baseline(
     if storage is None:
         return storage
 
-    return _download_single_baseline(storage, remote_key, db, db_path, rootdir, log)
+    return _download_single_baseline(
+        storage, remote_key, db, db_path, rootdir, log, expected_commit=expected_commit
+    )
 
 
 def _download_single_baseline(
@@ -98,52 +110,43 @@ def _download_single_baseline(
     db_path: Path,
     rootdir: str,
     log: Any,
+    *,
+    expected_commit: str | None = None,
 ) -> Any:
     """Download a single baseline file and import it."""
-    dl_start = time.time()
-    # Use a stable cache path so ETag sidecar files persist across runs
-    cache_path = db_path.parent / f"remote_{remote_key}"
-
-    try:
-        downloaded = storage.download(remote_key, cache_path)
-        if downloaded:
-            log.debug("Downloaded remote baseline in %.3fs", time.time() - dl_start)
-        else:
-            log.debug("Remote baseline unchanged (cache hit)")
-    except FileNotFoundError:
-        log.debug("No remote baseline found — skipping import")
-        return storage
-
+    # Keep one local copy, even when each commit has its own remote object.
+    cache_path = db_path.with_name(f"remote_{db_path.name}")
+    downloaded = storage.download(remote_key, cache_path)
     if db is None:
         return storage
 
-    # Skip redundant import when baseline is unchanged and already imported
-    if not downloaded and db.get_metadata("remote_baseline_etag"):
+    if (
+        not downloaded
+        and db.get_metadata("remote_baseline_etag")
+        and db.get_metadata("remote_baseline_version") == file_version(cache_path)
+    ):
+        check_expected_commit(db.get_metadata("baseline_commit"), expected_commit)
         log.debug("Remote baseline unchanged and already imported — skipping")
-        _check_baseline_staleness(db, rootdir, log)
-        return storage
+    else:
+        if expected_commit is not None:
+            commit = db.get_external_metadata(str(cache_path), "baseline_commit")
+            check_expected_commit(commit, expected_commit)
 
-    try:
-        import_start = time.time()
+        # A failed import must never mark a newer cache entry as already in use.
+        db.set_metadata("remote_baseline_etag", "")
         result = db.import_baseline_from(str(cache_path))
-        log.debug(
-            "Imported %s baseline fingerprints and %s test executions in %.3fs",
-            result.baseline_count,
-            result.test_execution_count,
-            time.time() - import_start,
-        )
-        logger.info(
+        check_expected_commit(db.get_metadata("baseline_commit"), expected_commit)
+        db.set_metadata("remote_baseline_version", file_version(cache_path))
+        db.set_metadata("remote_baseline_etag", "1")
+        log.info(
             "✓ pytest-difftest: Imported %s baseline fingerprints"
             " and %s test executions from remote into %s",
             result.baseline_count,
             result.test_execution_count,
             db_path,
         )
-        db.set_metadata("remote_baseline_etag", "1")
-        _check_baseline_staleness(db, rootdir, log)
-    except Exception as e:
-        logger.warning("⚠ pytest-difftest: Failed to import remote baseline: %s", e)
 
+    _check_baseline_staleness(db, rootdir, log)
     return storage
 
 
@@ -192,8 +195,6 @@ def upload_to_remote(remote_url: str, local_path: Path) -> None:
 
     *remote_url* must point to a specific file (not a prefix).
     """
-    from pytest_difftest.storage import get_storage
-
     base_url, key = parse_remote_url(remote_url)
     if not key:
         raise ValueError(f"Remote URL must point to a specific file, not a prefix: {remote_url}")

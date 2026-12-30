@@ -6,9 +6,6 @@ Uses pytester for integration tests that run pytest in subprocess isolation.
 
 import pytest
 
-# Enable pytester fixture
-pytest_plugins = ["pytester"]
-
 
 @pytest.fixture
 def sample_project(pytester):

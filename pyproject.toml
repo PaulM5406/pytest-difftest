@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pytest-difftest"
-version = "0.3.0"
+version = "0.4.0"
 description = "Blazingly fast test selection for pytest - only run tests affected by your changes (Rust-powered)"
 readme = "README.md"
 authors = [{name = "Paul Milesi"}]
@@ -63,6 +63,7 @@ features = ["pyo3/extension-module"]
 compatibility = "manylinux2014"
 
 [tool.pytest.ini_options]
+addopts = "-p pytester"
 testpaths = ["python/tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]

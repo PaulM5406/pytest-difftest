@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  pull_request:
+    branches: [main]
+    paths: [".github/workflows/release.yml"]
   push:
     tags:
       - "v*"
@@ -11,7 +14,10 @@ permissions:
 jobs:
   ci-check:
     name: Verify CI passed
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
       - name: Wait for CI workflow to pass
         env:
@@ -20,8 +26,8 @@ jobs:
           SHA=${{ github.sha }}
           echo "Waiting for CI to complete on $SHA..."
           for i in $(seq 1 30); do
-            STATUS=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs" \
-              --jq ".workflow_runs[] | select(.head_sha == \"$SHA\") | .conclusion" | head -1)
+            STATUS=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$SHA&per_page=1" \
+              --jq '.workflow_runs[0].conclusion // "pending"')
             if [ "$STATUS" = "success" ]; then
               echo "CI passed!"
               exit 0
@@ -37,7 +43,6 @@ jobs:
 
   build-wheels:
     name: "Build wheels (${{ matrix.target }})"
-    needs: [ci-check]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -47,15 +52,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.14"
       - name: Set up QEMU
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         uses: docker/setup-qemu-action@v3
@@ -67,6 +72,11 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist --interpreter 3.9 3.10 3.11 3.12 3.13 3.14
           manylinux: "2014"
+      - name: Check that every supported interpreter has a wheel
+        run: |
+          for abi in cp39 cp310 cp311 cp312 cp313 cp314; do
+            test -f dist/*-"$abi"-"$abi"-*.whl
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.target }}
@@ -74,7 +84,6 @@ jobs:
 
   build-sdist:
     name: Build sdist
-    needs: [ci-check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,10 +96,12 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [ci-check, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     environment: release
     permissions:

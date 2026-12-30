@@ -28,6 +28,34 @@ def get_git_commit_sha(rootdir: str) -> str | None:
     return None
 
 
+def clean_revision(rootdir: str, revision: str | None) -> str:
+    """Local edits must never acquire a commit pin just because HEAD is unchanged."""
+    import subprocess
+
+    if not revision:
+        return ""
+    try:
+        status = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+                ":(exclude).pytest_cache/**",
+                ":(exclude,glob)**/__pycache__/**",
+            ],
+            cwd=rootdir,
+            capture_output=True,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    return revision if status.returncode == 0 and not status.stdout else ""
+
+
 def check_baseline_staleness(baseline_commit: str, rootdir: str) -> str | None:
     """Check if the baseline commit is stale relative to current HEAD.
 
