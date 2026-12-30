@@ -63,6 +63,10 @@ fn extract_module_skeleton(
                 if start <= source_lines.len() {
                     let def_lines = extract_signature_lines(&source_lines, start, end);
                     skeleton_parts.push(def_lines.join("\n"));
+                    if let ast::Stmt::ClassDef(class) = stmt {
+                        // Class attributes are evaluated at import just like module constants.
+                        skeleton_parts.push(extract_module_skeleton(source, &class.body, locator)?);
+                    }
                 }
             }
 

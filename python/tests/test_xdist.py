@@ -53,20 +53,30 @@ class TestXdistDiff:
     def test_diff_no_changes_with_xdist(self, baselined_project):
         """Diff mode should work with -n 2 after a baseline has been created."""
         result = baselined_project.runpytest_subprocess("--diff", "-n", "2", "-v")
-        # No changes => all tests deselected
-        # Exit code 5 (NO_TESTS_COLLECTED) is expected when all tests deselected
-        assert result.ret in (0, 5)
+        result.assert_outcomes()
+        result.stderr.no_fnmatch_line("*Traceback*")
 
     def test_diff_detects_changes_with_xdist(self, baselined_project):
-        """Diff mode with xdist should detect code changes and run affected tests."""
-        # Modify lib.py to change a function
-        lib_file = baselined_project.path / "lib.py"
-        lib_file.write_text("def helper():\n    return 42  # changed\n")
+        """Keep only the affected test when its file contains other tests."""
+        calc = baselined_project.path / "mylib" / "calculator.py"
+        calc.write_text(calc.read_text().replace("a + b", "a + b + 0"))
 
-        result = baselined_project.runpytest_subprocess("--diff", "-n", "2", "-v")
-        # Should detect change and run affected test
-        # Exit code could be 0 (tests passed) or 5 (no tests collected if none affected)
-        assert result.ret in (0, 5)
+        result = baselined_project.runpytest_subprocess(
+            "--diff", "-n", "2", "--dist=worksteal", "-v"
+        )
+        result.assert_outcomes(passed=1)
+        result.stdout.fnmatch_lines(["*test_add*"])
+        result.stderr.no_fnmatch_line("*Traceback*")
+
+    def test_explicit_unrecorded_test_in_known_file(self, sample_project):
+        path = "tests/test_calc.py"
+        sample_project.runpytest_subprocess("--diff-baseline", f"{path}::test_add").assert_outcomes(
+            passed=1
+        )
+        result = sample_project.runpytest_subprocess("--diff", "-n", "2", path, "-v")
+        result.assert_outcomes(passed=1)
+        result.stdout.fnmatch_lines(["*test_multiply*"])
+        result.stderr.no_fnmatch_line("*Traceback*")
 
 
 class TestXdistDbCoordination:

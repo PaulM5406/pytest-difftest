@@ -24,6 +24,7 @@ from pytest_difftest._config import (
 )
 from pytest_difftest._git import get_git_commit_sha
 from pytest_difftest._storage_ops import download_and_import_baseline, upload_baseline
+from pytest_difftest._watch import watch_digest
 from pytest_difftest._xdist import is_xdist_controller, is_xdist_worker
 
 import _pytest.outcomes
@@ -117,7 +118,7 @@ class PytestDiffPlugin:
             None  # Fingerprint cache for avoiding re-parsing
         )
         self.deselected_items: list[Any] = []
-        self._early_diff_data: dict[str, Any] | None = None
+        self._early_diff_data: dict[str, set[str]] | None = None
         self.current_test: str | None = None
         self.test_start_time: float | None = None
         self.test_files_executed: list[str] = []
@@ -168,8 +169,14 @@ class PytestDiffPlugin:
             changed = _core.detect_changes(
                 str(self.db_path), str(get_rootdir(config)), self.scope_paths
             )
+            if changed.requires_full_run:
+                logger.info(
+                    "pytest-difftest: Cannot narrow selection for modified files. Running all tests."
+                )
+                return
+
             recorded_tests = set(self.db.get_recorded_tests())
-            known_test_files: set[str] = {nid.split("::")[0] for nid in recorded_tests}
+            known_test_files: set[str] = {nid.partition("::")[0] for nid in recorded_tests}
 
             # Exclude files with unrecorded (failed) tests from skip candidates.
             # These files need to be collected so unrecorded tests can be re-run.
@@ -178,29 +185,50 @@ class PytestDiffPlugin:
                 try:
                     all_collected = set(json.loads(raw))
                     unrecorded = all_collected - recorded_tests
-                    files_with_unrecorded = {nid.split("::")[0] for nid in unrecorded}
+                    files_with_unrecorded = {nid.partition("::")[0] for nid in unrecorded}
                     known_test_files -= files_with_unrecorded
                 except (json.JSONDecodeError, TypeError):
                     pass
 
-            affected_test_files: set[str] = set()
-            if changed.has_changes():
-                affected_tests = set(self.db.get_affected_tests(changed.changed_blocks))
-                affected_test_files = {nid.split("::")[0] for nid in affected_tests}
-                # Include modified test files themselves (may contain new tests)
-                affected_test_files |= {f for f in changed.modified if self._is_test_file(f)}
+            affected_tests = (
+                set(self.db.get_affected_tests(changed.changed_blocks))
+                if changed.has_changes()
+                else set()
+            )
+            modified = set(changed.modified)
+            if modified:
+                logger.info("\n✓ pytest-difftest: Detected %s modified files", len(modified))
+            else:
+                logger.info("\n✓ pytest-difftest: No changes detected")
 
+            # Explicit paths bypass pytest_ignore_collect. Filter their tests by
+            # node ID so a partial baseline never hides an unrecorded test.
+            root = get_rootdir(config)
+            for arg in config.args:
+                path = Path(arg.partition("::")[0]).resolve()
+                if path.is_relative_to(root):
+                    known_test_files.discard(path.relative_to(root).as_posix())
+
+            # Send one path per unaffected file, and individual node IDs only
+            # for files where some tests still need to run.
+            ignored_files = (
+                known_test_files - modified - {nid.partition("::")[0] for nid in affected_tests}
+            )
+            whole_files = ignored_files | modified
+            deselected_tests = {
+                nid
+                for nid in recorded_tests - affected_tests
+                if nid.partition("::")[0] not in whole_files
+            }
             self._early_diff_data = {
-                "changed": changed,
-                "recorded_tests": recorded_tests,
-                "known_test_files": known_test_files,
-                "affected_test_files": affected_test_files,
+                "ignored_files": ignored_files,
+                "deselected_tests": deselected_tests,
             }
             logger.debug(
-                "Early diff analysis in %.3fs: %s known files, %s affected files",
+                "Early diff analysis in %.3fs: %s files skipped, %s tests deselected",
                 time.time() - start,
-                len(known_test_files),
-                len(affected_test_files),
+                len(ignored_files),
+                len(deselected_tests),
             )
         except Exception as e:
             logger.warning("⚠ pytest-difftest: Early diff analysis failed: %s", e)
@@ -281,22 +309,8 @@ class PytestDiffPlugin:
         if self.baseline:
             self._init_coverage(config)
 
-        # Reconstruct early diff data from workerinput (controller already computed it)
-        workerinput = get_workerinput(config)
-        known = workerinput.get("pytest_difftest_known_test_files")
-        affected = workerinput.get("pytest_difftest_affected_test_files")
-        if known is not None and affected is not None:
-            self._early_diff_data = {
-                "changed": None,
-                "recorded_tests": set(),
-                "known_test_files": set(known),
-                "affected_test_files": set(affected),
-            }
-            logger.debug(
-                "Worker received early diff data: %s known, %s affected files",
-                len(known),
-                len(affected),
-            )
+        self._watch_changed = get_workerinput(config).get("pytest_difftest_watch_changed", False)
+        self._early_diff_data = get_workerinput(config).get("pytest_difftest_selection")
 
         # Skip remote download - controller already did it
         logger.debug("Worker pytest_configure completed in %.3fs", time.time() - start)
@@ -369,6 +383,13 @@ class PytestDiffPlugin:
                     returncode=1,
                 )
 
+        # Compute once, before tests can change generated files.
+        self._watch_digest = watch_digest(get_rootdir(config), config.getini("diff_watch"))
+        self._watch_changed = (self.db.get_metadata("watch_digest") or "") != self._watch_digest
+        if self._watch_changed:
+            logger.info("pytest-difftest: Watched inputs changed. Running all tests.")
+            return
+
         # Run early diff analysis so pytest_ignore_collect can skip unchanged files
         self._run_early_diff_analysis(config)
 
@@ -379,11 +400,20 @@ class PytestDiffPlugin:
         import coverage
 
         cov_start = time.time()
+        # "source" makes get_data() scan the project for unexecuted files after every
+        # test. Use an include glob unless the project path itself contains glob syntax.
+        root = get_rootdir(config).resolve()
+        prefix = Path(sys.prefix).resolve()
+        local_env = root in prefix.parents
+        use_glob = not any(char in str(prefix if local_env else root) for char in "*?[]")
         self.cov = coverage.Coverage(
             data_file=None,  # Don't save coverage data
             branch=False,
             config_file=False,
-            source=[str(get_rootdir(config))],
+            include=[str(root / "*")] if use_glob else None,
+            # An explicit include overrides coverage's default exclusion of site-packages.
+            omit=[str(prefix / "*")] if use_glob and local_env else None,
+            source=None if use_glob else [str(root)],
         )
         logger.debug("Coverage initialized in %.3fs", time.time() - cov_start)
 
@@ -407,7 +437,7 @@ class PytestDiffPlugin:
             return None
 
         try:
-            rel = str(collection_path.relative_to(get_rootdir(config)))
+            rel = collection_path.relative_to(get_rootdir(config)).as_posix()
         except ValueError:
             return None
 
@@ -415,11 +445,7 @@ class PytestDiffPlugin:
         if not self._is_test_file(rel):
             return None
 
-        known_test_files = self._early_diff_data["known_test_files"]
-        affected_test_files = self._early_diff_data["affected_test_files"]
-
-        # Skip if file is known to DB AND not affected by changes
-        if rel in known_test_files and rel not in affected_test_files:
+        if rel in self._early_diff_data["ignored_files"]:
             return True
 
         return None
@@ -442,6 +468,9 @@ class PytestDiffPlugin:
                     pass
             self.db.set_metadata("baseline_collected_nodeids", json.dumps(sorted(all_nodeids)))
 
+        if self._watch_changed:
+            return
+
         if self.baseline and not self.force:
             # Scope mismatch in baseline mode: run all tests to rebuild properly
             if check_scope_mismatch(self.db, config, self.scope_paths, is_baseline=True):
@@ -455,6 +484,12 @@ class PytestDiffPlugin:
                     changed = _core.detect_changes(
                         str(self.db_path), str(get_rootdir(config)), self.scope_paths
                     )
+
+                    if changed.requires_full_run:
+                        logger.info(
+                            "pytest-difftest: Cannot narrow incremental baseline. Running all tests."
+                        )
+                        return
 
                     # Find unrecorded tests (e.g. previously failed)
                     recorded_tests = set(self.db.get_recorded_tests())
@@ -517,94 +552,24 @@ class PytestDiffPlugin:
         # Warn if diff scope differs from baseline scope
         check_scope_mismatch(self.db, config, self.scope_paths, is_baseline=False)
 
-        try:
-            # Reuse early diff data if available, otherwise compute fresh
-            if self._early_diff_data:
-                changed = self._early_diff_data["changed"]
-                recorded_tests = self._early_diff_data["recorded_tests"]
+        if self._early_diff_data is None:
+            # Analysis failed or requires the full suite. Never narrow the selection.
+            return
+
+        deselected_tests = self._early_diff_data["deselected_tests"]
+        selected = []
+        self.deselected_items = []
+        for item in items:
+            if item.nodeid in deselected_tests:
+                self.deselected_items.append(item)
             else:
-                changed = _core.detect_changes(
-                    str(self.db_path), str(get_rootdir(config)), self.scope_paths
-                )
-                assert self.db is not None
-                recorded_tests = set(self.db.get_recorded_tests())
+                selected.append(item)
 
-            assert self.db is not None
-
-            # Find tests with no recorded execution (e.g. previously failed)
-            unrecorded_tests = {item.nodeid for item in items if item.nodeid not in recorded_tests}
-            if unrecorded_tests:
-                logger.info("  %s unrecorded tests will be re-run", len(unrecorded_tests))
-
-            if changed.has_changes():
-                logger.info(
-                    "\n✓ pytest-difftest: Detected %s modified files", len(changed.modified)
-                )
-                logger.info("  Changed blocks in %s files", len(changed.changed_blocks))
-
-                # Get affected tests from database
-                affected_tests = set(self.db.get_affected_tests(changed.changed_blocks))
-
-                # Also select tests living in modified files (new test files)
-                # changed.modified contains relative paths; resolve them against rootdir
-                rootdir = get_rootdir(config)
-                modified_abs = {str((rootdir / f).resolve()) for f in changed.modified}
-                for item in items:
-                    if str(Path(item.fspath).resolve()) in modified_abs:
-                        affected_tests.add(item.nodeid)
-
-                # Include unrecorded tests
-                affected_tests |= unrecorded_tests
-
-                if affected_tests:
-                    # Select only affected tests
-                    selected = [item for item in items if item.nodeid in affected_tests]
-                    self.deselected_items = [item for item in items if item not in selected]
-                    items[:] = selected
-
-                    logger.info("  Running %s affected tests", len(selected))
-                    logger.info("  Skipping %s unaffected tests", len(self.deselected_items))
-
-                    if self.deselected_items:
-                        config.hook.pytest_deselected(items=self.deselected_items)
-                else:
-                    # No tests affected - check if database has test data
-                    stats = self.db.get_stats()
-                    if stats.get("test_count", 0) == 0:
-                        # Database is empty - run all tests to build it
-                        logger.info("  No tests affected by changes (database is empty)")
-                        logger.info("  Running all %s tests to build database", len(items))
-                    else:
-                        # Database has data but no tests affected - skip all
-                        logger.info("  No tests affected by changes")
-                        logger.info("  Skipping all %s tests", len(items))
-                        self.deselected_items = items[:]
-                        items[:] = []
-                        config.hook.pytest_deselected(items=self.deselected_items)
-            elif unrecorded_tests:
-                logger.info("\n✓ pytest-difftest: No changes detected")
-                # Run unrecorded tests (previously failed)
-                selected = [item for item in items if item.nodeid in unrecorded_tests]
-                self.deselected_items = [item for item in items if item not in selected]
-                items[:] = selected
-
-                logger.info("  Running %s unrecorded tests", len(selected))
-                logger.info("  Skipping %s recorded tests", len(self.deselected_items))
-
-                if self.deselected_items:
-                    config.hook.pytest_deselected(items=self.deselected_items)
-            else:
-                logger.info("\n✓ pytest-difftest: No changes detected")
-                logger.info("  Skipping all %s tests", len(items))
-                self.deselected_items = items
-                items[:] = []
-                config.hook.pytest_deselected(items=self.deselected_items)
-        except Exception as e:
-            logger.warning("\n⚠ pytest-difftest: Error during change detection: %s", e)
-            logger.info("  Running all tests")
-            import traceback
-
-            traceback.print_exc()
+        items[:] = selected
+        logger.info("  Running %s affected tests", len(selected))
+        logger.info("  Skipping %s unaffected tests", len(self.deselected_items))
+        if self.deselected_items:
+            config.hook.pytest_deselected(items=self.deselected_items)
 
     def pytest_runtest_protocol(self, item: Any, nextitem: Any) -> None:
         """Start coverage collection for a test"""
@@ -828,6 +793,7 @@ class PytestDiffPlugin:
                     rootdir = str(get_rootdir(self.config))
                     relative_scopes = relative_scope_paths(self.scope_paths, rootdir)
                     self.db.set_metadata("baseline_scope", json.dumps(relative_scopes))
+                    self.db.set_metadata("watch_digest", self._watch_digest)
             except Exception as e:
                 terminalreporter.write_sep(
                     "=",
@@ -937,6 +903,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Upload baseline DB to remote storage after --diff-baseline completes",
     )
 
+    parser.addini(
+        "diff_watch",
+        type="linelist",
+        default=[],
+        help="Project-relative file globs whose changes require the full test scope",
+    )
+
     # Register ini options for pyproject.toml configuration
     parser.addini(
         "diff_batch_size",
@@ -996,13 +969,8 @@ try:
         node.workerinput["pytest_difftest_db_path"] = str(plugin.db_path)
         node.workerinput["pytest_difftest_initialized"] = True
 
-        # Pass early diff data so workers can skip unchanged files
-        if plugin._early_diff_data:
-            node.workerinput["pytest_difftest_known_test_files"] = list(
-                plugin._early_diff_data["known_test_files"]
-            )
-            node.workerinput["pytest_difftest_affected_test_files"] = list(
-                plugin._early_diff_data["affected_test_files"]
-            )
+        # execnet serializes Python sets, but cannot serialize Rust ChangedFiles.
+        node.workerinput["pytest_difftest_watch_changed"] = plugin._watch_changed
+        node.workerinput["pytest_difftest_selection"] = plugin._early_diff_data
 except ImportError:
     pass

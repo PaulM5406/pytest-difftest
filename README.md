@@ -51,19 +51,45 @@ pytest --diff-baseline --diff-force
 2. **Change Detection** (`--diff`) - Parses modified files with Rust, computes block-level checksums, compares against stored fingerprints.
 3. **Test Selection** - Skips collecting unchanged test files entirely, queries the database for tests depending on changed blocks, runs only those.
 
+With pytest-xdist, the controller computes the file and test selection once and shares it with every local worker.
+
 ## Test Selection Behavior
 
 | Scenario | `--diff` | `--diff-baseline` |
 |----------|----------|-------------------|
 | No changes | Skips all tests | Skips all tests (incremental) |
-| Modified source file | Runs tests depending on changed blocks | Runs affected tests, updates baseline |
+| Changed function body | Runs tests depending on changed blocks | Runs affected tests, updates baseline |
+| Deleted Python file, changed source module signature or constant, changed shared test helper | Runs the full requested scope | Runs the full requested scope and updates the baseline |
 | New test/source file | Runs tests in/depending on the new file | Adds to baseline |
 | Failing tests | Always re-selected | Re-run until they pass |
 | Skipped / xfail tests | Deselected (recorded in baseline) | Recorded, deselected on incremental |
 | First run (empty DB) | Runs all tests | Runs all tests |
 | `--diff-force` | N/A | Full rebuild, re-runs all tests |
 
+### Selection limits
+
+Coverage starts when each test runs. A module can import a constant before that point.
+To account for this, changes to module-level statements, class attributes or signatures in
+existing source files trigger a full run within the requested pytest scope. The same applies
+to changes in `conftest.py`, shared Python helpers under `test/` or `tests/`, and Python
+files that the bundled parser cannot parse. An unchanged unsupported file keeps its content
+hash and does not trigger a full run on every invocation.
+
+Selection can still miss changes to SQL, templates, configuration, dynamic imports, functions
+called only at import time and shared state. Run the full suite before merging. Rebuild an
+older baseline with `pytest --diff-baseline --diff-force` to refresh class fingerprints.
+
 ## Configuration
+
+List files that are read outside Python coverage or during imports in `diff_watch`.
+Patterns are relative to the project root. Additions, deletions and edits under these
+patterns invalidate selection for the entire requested scope. The default list is empty.
+Avoid watching generated files, caches or the baseline itself.
+
+```toml
+[tool.pytest.ini_options]
+diff_watch = ["templates/**/*.jinja2", "sql/**/*.sql", "settings.py"]
+```
 
 ### Command Line Options
 
@@ -122,6 +148,8 @@ pytest-difftest merge s3://bucket/baseline.db s3://bucket/run-123/
 ```
 
 ### CLI: `pytest-difftest merge`
+
+The merge keeps the union of scopes and collected test IDs so failures in earlier shards get retried.
 
 ```bash
 # Merge local files

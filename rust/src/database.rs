@@ -702,11 +702,16 @@ impl PytestDiffDatabase {
     pub fn save_baseline_fingerprints_batch(
         &mut self,
         fingerprints: Vec<Fingerprint>,
+        deleted: &[String],
     ) -> Result<usize> {
         let mut conn = self.conn.write();
 
         // Start transaction
         let tx = conn.transaction()?;
+
+        for filename in deleted {
+            tx.execute("DELETE FROM baseline_fp WHERE filename = ?1", [filename])?;
+        }
 
         let mut count = 0;
         for fp in fingerprints {
@@ -744,49 +749,36 @@ impl PytestDiffDatabase {
 
     /// Merge metadata from attached source_db into the main database.
     ///
-    /// Most metadata keys use INSERT OR REPLACE (last writer wins).
-    /// `baseline_scope` is special: its JSON arrays are unioned so that
-    /// merging databases with different scopes produces the combined scope.
+    /// Keep all collected node IDs so a failed test in an earlier shard is
+    /// still retried even when other tests in the same file passed.
     fn merge_metadata(conn: &Connection) -> Result<()> {
-        // Read existing baseline_scope from target (before overwrite)
-        let existing_scope: Option<String> = conn
-            .query_row(
-                "SELECT data FROM metadata WHERE dataid = 'baseline_scope'",
-                [],
-                |row| row.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT src.dataid, src.data, dst.data FROM source_db.metadata src
+             LEFT JOIN metadata dst USING (dataid)",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (key, incoming, existing) in rows {
+            let value = match (key.as_str(), existing) {
+                ("baseline_scope" | "baseline_collected_nodeids", Some(current)) => {
+                    Self::union_json_arrays(&current, &incoming)?
+                }
+                _ => incoming,
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata (dataid, data) VALUES (?1, ?2)",
+                params![key, value],
             )
-            .optional()
-            .context("Failed to read existing baseline_scope")?;
-
-        // Overwrite all metadata from source
-        conn.execute(
-            "INSERT OR REPLACE INTO metadata (dataid, data)
-             SELECT dataid, data FROM source_db.metadata",
-            [],
-        )
-        .context("Failed to merge metadata from source")?;
-
-        // Union baseline_scope arrays if both sides had one
-        if let Some(existing) = existing_scope {
-            let source_scope: Option<String> = conn
-                .query_row(
-                    "SELECT data FROM metadata WHERE dataid = 'baseline_scope'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("Failed to read source baseline_scope")?;
-
-            if let Some(source) = source_scope {
-                let merged = Self::union_json_arrays(&existing, &source)?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO metadata (dataid, data) VALUES ('baseline_scope', ?1)",
-                    params![merged],
-                )
-                .context("Failed to write merged baseline_scope")?;
-            }
+            .with_context(|| format!("Failed to merge metadata key {key}"))?;
         }
-
         Ok(())
     }
 
@@ -934,7 +926,6 @@ impl PytestDiffDatabase {
                 )
                 .context("Failed to merge baselines from source")?;
 
-            // Merge metadata: union baseline_scope JSON arrays, replace everything else
             Self::merge_metadata(&conn)?;
 
             // Merge test execution data if source has those tables (backward compat)
@@ -1236,9 +1227,8 @@ fn serialize_checksums(checksums: &[i32]) -> Vec<u8> {
 
 /// Deserialize checksums from blob to Vec<i32>
 fn deserialize_checksums(blob: &[u8]) -> Vec<i32> {
-    blob.chunks_exact(4)
-        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
+    let (chunks, _) = blob.as_chunks::<4>();
+    chunks.iter().copied().map(i32::from_le_bytes).collect()
 }
 
 #[cfg(test)]
@@ -1783,13 +1773,16 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_unions_baseline_scope_metadata() {
+    fn test_merge_unions_baseline_scope_and_collected_nodeids() {
         // Source 1: scope = ["tests/integration/oh"]
         let source1_file = NamedTempFile::new().unwrap();
         let mut source1_db =
             PytestDiffDatabase::new_internal(source1_file.path().to_str().unwrap()).unwrap();
         source1_db
             .set_metadata_internal("baseline_scope", r#"["tests/integration/oh"]"#)
+            .unwrap();
+        source1_db
+            .set_metadata_internal("baseline_collected_nodeids", r#"["a.py::test_a"]"#)
             .unwrap();
         source1_db
             .save_baseline_fingerprint_internal(Fingerprint {
@@ -1813,6 +1806,9 @@ mod tests {
             )
             .unwrap();
         source2_db
+            .set_metadata_internal("baseline_collected_nodeids", r#"["b.py::test_b"]"#)
+            .unwrap();
+        source2_db
             .save_baseline_fingerprint_internal(Fingerprint {
                 filename: "b.py".to_string(),
                 checksums: vec![2],
@@ -1834,6 +1830,12 @@ mod tests {
         target_db
             .merge_baseline_from_internal(source2_file.path().to_str().unwrap())
             .unwrap();
+
+        let collected = target_db
+            .get_metadata_internal("baseline_collected_nodeids")
+            .unwrap()
+            .unwrap();
+        assert_eq!(collected, r#"["a.py::test_a","b.py::test_b"]"#);
 
         // baseline_scope should be the union of both, sorted
         let scope = target_db

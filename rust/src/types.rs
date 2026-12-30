@@ -151,6 +151,10 @@ pub struct ChangedFiles {
     /// Map of filename -> list of changed block checksums
     #[pyo3(get)]
     pub changed_blocks: HashMap<String, Vec<i32>>,
+
+    /// Coverage cannot safely narrow the selection for at least one change.
+    #[pyo3(get)]
+    pub requires_full_run: bool,
 }
 
 #[pymethods]
@@ -160,6 +164,7 @@ impl ChangedFiles {
         Self {
             modified,
             changed_blocks,
+            requires_full_run: false,
         }
     }
 

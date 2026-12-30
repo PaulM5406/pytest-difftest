@@ -58,9 +58,9 @@ pub(crate) fn calculate_fingerprint_internal(path: &str) -> Result<Fingerprint> 
     // Calculate file-level hash using Blake3 (fast!)
     let file_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
 
-    // Parse and extract blocks
-    let blocks = parse_module_internal(&content)
-        .map_err(|e| anyhow::anyhow!("Failed to parse Python file: {}", e))?;
+    // RustPython may lag the project's Python syntax. Save the file hash anyway.
+    // Even an empty Python module normally has at least one block.
+    let blocks = parse_module_internal(&content).unwrap_or_default();
 
     // Extract checksums
     let checksums: Vec<i32> = blocks.iter().map(|b| b.checksum).collect();
@@ -260,14 +260,15 @@ fn save_baseline_internal(
     }
 
     let changed_count = fingerprints_to_save.len();
-    let count = if changed_count > 0 {
+    let deleted = deleted_files(project_root, existing_baselines, &python_files);
+    let count = if changed_count > 0 || !deleted.is_empty() {
         if verbose {
             eprint!(
                 "pytest-difftest: Writing {} fingerprints to database...",
                 changed_count
             );
         }
-        let c = db.save_baseline_fingerprints_batch(fingerprints_to_save)?;
+        let c = db.save_baseline_fingerprints_batch(fingerprints_to_save, &deleted)?;
         if verbose {
             eprintln!(" done ({:.1}s)", db_save_start.elapsed().as_secs_f64());
         }
@@ -301,10 +302,7 @@ fn save_baseline_internal(
 
 /// Detect changes between current filesystem state and database
 ///
-/// Uses three-level change detection for optimal performance:
-/// 1. mtime check (fastest - file modification time)
-/// 2. file hash check (fast - blake3 hash of entire file)
-/// 3. block checksum comparison (precise - per-function/class checksums)
+/// Compares content hashes before parsing changed files for block-level checksums.
 ///
 /// # Arguments
 /// * `db_path` - Path to the pytest-difftest database
@@ -324,6 +322,36 @@ pub fn detect_changes(
     })?;
 
     Ok(changes)
+}
+
+fn deleted_files(
+    project_root: &str,
+    mut baselines: HashMap<String, Fingerprint>,
+    scanned: &[PathBuf],
+) -> Vec<String> {
+    let root = Path::new(project_root);
+    for path in scanned {
+        if let Ok(relative) = path.strip_prefix(root) {
+            baselines.remove(relative.to_string_lossy().as_ref());
+        }
+    }
+
+    // Only check paths missing from the scan. A narrower pytest invocation can
+    // hide existing test files, which must stay in the shared baseline.
+    baselines
+        .into_keys()
+        .filter(|name| matches!(root.join(name).try_exists(), Ok(false)))
+        .collect()
+}
+
+fn is_test_module(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with("test_") || name.ends_with("_test.py")
+}
+
+fn is_test_support(path: &Path) -> bool {
+    path.ends_with("conftest.py")
+        || (!is_test_module(path) && path.iter().any(|part| part == "tests" || part == "test"))
 }
 
 fn detect_changes_internal(
@@ -348,31 +376,45 @@ fn detect_changes_internal(
             let abs_path = path.to_string_lossy().to_string();
             let rel_path = make_relative(&abs_path, project_root);
             match check_file_changed_with_baseline(&baselines, path, &rel_path) {
-                Ok(Some(change)) => Some(change),
+                Ok(Some(change)) => Some((rel_path, change)),
                 Ok(None) => None,
-                Err(_) => None,
+                Err(_) => Some((
+                    rel_path,
+                    FileChange {
+                        checksums: vec![],
+                        full_run: true,
+                    },
+                )),
             }
         })
         .collect();
 
     // Separate modified files from changed blocks
-    let mut modified = Vec::new();
+    let mut modified = deleted_files(project_root, baselines, &python_files);
+    let mut requires_full_run = !modified.is_empty();
     let mut changed_blocks = HashMap::new();
 
-    for (file, blocks) in changed_entries {
+    for (file, change) in changed_entries {
+        requires_full_run |= change.full_run || is_test_support(Path::new(&file));
         modified.push(file.clone());
-        if !blocks.is_empty() {
-            changed_blocks.insert(file, blocks);
+        if !change.checksums.is_empty() {
+            changed_blocks.insert(file, change.checksums);
         }
     }
 
     Ok(ChangedFiles {
         modified,
         changed_blocks,
+        requires_full_run,
     })
 }
 
-/// Check if a file has changed using three-level detection (with pre-loaded baseline)
+struct FileChange {
+    checksums: Vec<i32>,
+    full_run: bool,
+}
+
+/// Check if a file has changed using the pre-loaded baseline.
 ///
 /// This version takes a pre-loaded HashMap of baselines for parallel processing.
 /// `rel_filename` is the path relative to project root, used for DB lookups and return values.
@@ -381,7 +423,7 @@ fn check_file_changed_with_baseline(
     baselines: &HashMap<String, Fingerprint>,
     path: &Path,
     rel_filename: &str,
-) -> Result<Option<(String, Vec<i32>)>> {
+) -> Result<Option<FileChange>> {
     // Get baseline fingerprint from pre-loaded map (keyed by relative path)
     let stored_fp = match baselines.get(rel_filename) {
         Some(fp) => fp,
@@ -389,33 +431,19 @@ fn check_file_changed_with_baseline(
             // No baseline for this file - it's new, treat as changed
             // Parse to get checksums so new tests in this file can be selected
             let current_fp = calculate_fingerprint_internal(path.to_string_lossy().as_ref())?;
-            let checksums = current_fp.checksums.clone();
-            return Ok(Some((rel_filename.to_string(), checksums)));
+            return Ok(Some(FileChange {
+                full_run: current_fp.checksums.is_empty(),
+                checksums: current_fp.checksums,
+            }));
         }
     };
 
-    // Level 1: mtime check (fastest)
-    let metadata = std::fs::metadata(path)?;
-    let current_mtime = metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)?
-        .as_secs_f64();
-
-    if (current_mtime - stored_fp.mtime).abs() < 0.001 {
-        // mtime unchanged - file definitely not modified
-        return Ok(None);
-    }
-
-    // Level 2: file hash check (fast)
+    // Checkouts and file copies may preserve timestamps across content changes.
     let content = std::fs::read_to_string(path)?;
-    let current_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-
-    if current_hash == stored_fp.file_hash {
-        // Hash unchanged - content is identical (mtime changed but not content)
+    if blake3::hash(content.as_bytes()).to_hex().as_str() == stored_fp.file_hash {
         return Ok(None);
     }
 
-    // Level 3: block checksum comparison (precise)
     let current_blocks = parse_module_internal(&content)
         .map_err(|e| anyhow::anyhow!("Parse error in {}: {}", rel_filename, e))?;
 
@@ -429,7 +457,13 @@ fn check_file_changed_with_baseline(
     // Find which specific blocks changed
     let changed_checksums = find_changed_checksums(&stored_fp.checksums, &current_checksums);
 
-    Ok(Some((rel_filename.to_string(), changed_checksums)))
+    // Block zero covers module-level code, including imported values and class
+    // attributes evaluated before pytest starts collecting per-test coverage.
+    let module_changed = current_checksums.first() != stored_fp.checksums.first();
+    Ok(Some(FileChange {
+        checksums: changed_checksums,
+        full_run: stored_fp.checksums.is_empty() || (module_changed && !is_test_module(path)),
+    }))
 }
 
 /// Find all Python files in a directory
@@ -480,22 +514,8 @@ fn find_python_files(root: &str, scope_paths: &[String]) -> Result<Vec<PathBuf>>
                 std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
             };
 
-            // Determine if this is a test file
-            let filename = abs_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let is_test_filename = filename.starts_with("test_") || filename.ends_with("_test.py");
-            let in_tests_dir = abs_path.components().any(|c| {
-                if let std::path::Component::Normal(name) = c {
-                    let name_str = name.to_string_lossy();
-                    name_str == "tests" || name_str == "test"
-                } else {
-                    false
-                }
-            });
-            let is_test_file = is_test_filename || in_tests_dir;
-
-            // Scope paths only apply to test files
-            // Source files are always included
-            if is_test_file && !scope_paths_abs.is_empty() {
+            // Shared helpers and parent conftest.py files can affect any scope.
+            if is_test_module(&abs_path) && !scope_paths_abs.is_empty() {
                 let in_scope = scope_paths_abs
                     .iter()
                     .any(|scope| abs_path.starts_with(scope));
