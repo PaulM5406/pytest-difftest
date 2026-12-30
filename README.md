@@ -89,10 +89,12 @@ The first test to import a module can compute values that later tests reuse. In 
 the plugin treats the blocks executed by that first test as shared. Edits to functions
 decorated with `cache`, `lru_cache` or `cached_property` also run the requested scope.
 Changing the pytest configuration file, ini overrides or options added by initial
-conftests invalidates selection. Include extra data used to generate tests in `diff_watch`.
+conftests invalidates selection. The same applies to warning filters, `--runxfail`,
+doctest collection and import mode. Include extra data used to generate tests in `diff_watch`.
 
 A filtered baseline retains only successful records and reusable tests. Later runs retry
-failed, unrecorded and unfinished tests, including siblings omitted by `--lf` or an explicit node ID.
+failed, unrecorded and unfinished tests, including siblings omitted by `--lf` or an
+explicit node ID (including `--pyargs`).
 `--collect-only` leaves the previous reference in place.
 
 Selection is a development aid. Run the full suite before merging. Changes to SQL,

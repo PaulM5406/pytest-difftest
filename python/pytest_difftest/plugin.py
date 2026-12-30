@@ -574,8 +574,11 @@ class PytestDiffPlugin:
             previous = json.loads(self.db.get_metadata("baseline_shared_blocks") or "{}")
             self._merge_blocks(previous)
         partial = self._explicit_paths(self.config, partial_only=True)
-        if self.config.getoption("lf", default=False):
-            # --lf may prune siblings before pytest_collection_modifyitems.
+        if self.config.getoption("lf", default=False) or (
+            self.config.option.pyargs and any("::" in arg for arg in self.config.args)
+        ):
+            # --lf can prune siblings before collection. --pyargs resolves
+            # dotted names to files that cannot be inferred from argv alone.
             partial.update(node.partition("::")[0] for node in self._collected)
         metadata = {
             "baseline_collected_nodeids": sorted(self._collected),

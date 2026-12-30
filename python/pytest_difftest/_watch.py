@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -11,14 +12,34 @@ if TYPE_CHECKING:
     import pytest
 
 
+# A change in one of these built-in options can turn a passing file into
+# a failing one without a change to any of its source lines.
+_EXECUTION_OPTIONS = {
+    "assertmode",
+    "doctest_ignore_import_errors",
+    "doctestglob",
+    "doctestmodules",
+    "importmode",
+    "noconftest",
+    "pythonwarnings",
+    "runxfail",
+    "strict",
+    "strict_config",
+    "strict_markers",
+}
+
+
 def selection_digest(config: pytest.Config) -> str:
     """Include project collection settings, without writing option values to disk."""
     # pytest parses its own options before loading initial conftests. Projects
     # can add options at that point, e.g. to generate more parametrized cases.
     initial = vars(getattr(config, "known_args_namespace"))
-    custom = {k: v for k, v in vars(config.option).items() if k not in initial}
+    options = {
+        k: v for k, v in vars(config.option).items() if k not in initial or k in _EXECUTION_OPTIONS
+    }
     settings = {
-        "options": custom,
+        "options": options,
+        "warnings": sys.warnoptions,
         "ini": hashlib.sha256(config.inipath.read_bytes()).hexdigest() if config.inipath else None,
         "overrides": config.getoption("override_ini", default=[]),
         "inputs": watch_digest(config.rootpath, config.getini("diff_watch")),
