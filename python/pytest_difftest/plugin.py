@@ -378,6 +378,7 @@ class PytestDiffPlugin:
             # An explicit include overrides coverage's default exclusion of site-packages.
             omit=[str(prefix / "*")] if use_glob and local_env else None,
         )
+        config.add_cleanup(self._reset_coverage)
         logger.debug("Coverage initialized in %.3fs", time.time() - cov_start)
 
     def pytest_ignore_collect(self, collection_path: Path, config: pytest.Config) -> bool | None:
@@ -520,10 +521,21 @@ class PytestDiffPlugin:
                 purge(files)
             self._tests_since_reset += 1
             if purge is None or self._tests_since_reset >= _COLLECTOR_RESET_INTERVAL:
-                self.cov.erase()
-                self._tests_since_reset = 0
+                self._reset_coverage(data)
             else:
                 data.erase()
+
+    def _reset_coverage(self, data: Any = None) -> None:
+        if not self._tests_since_reset:
+            return
+        if data is None:
+            data = self.cov.get_data()
+        self.cov.erase()
+        # Some coverage.py versions keep every old data object until exit.
+        # Release its in-memory SQLite connection while we still have it.
+        if (close := getattr(data, "close", None)) is not None:
+            close(force=True)
+        self._tests_since_reset = 0
 
     def _record_test(self, nodeid: str) -> None:
         duration = time.monotonic() - self._started
