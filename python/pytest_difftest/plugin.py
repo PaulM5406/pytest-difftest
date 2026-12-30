@@ -42,6 +42,9 @@ BASELINE_FORMAT = "5"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
 _REQUEST = pytest.StashKey[tuple[str, tuple[str, ...]]]()
 PYTHON_VERSION = ".".join(map(str, sys.version_info[:3]))
+# The collector revisits every file it has seen on each flush. Bound that
+# work independently of DB batches, including when tests fail.
+_COLLECTOR_RESET_INTERVAL = 32
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -106,6 +109,7 @@ class PytestDiffPlugin:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db: _core.PytestDiffDatabase | None = None
         self.cov: Any = None
+        self._tests_since_reset = 0
         self.fp_cache: _core.FingerprintCache | None = (
             None  # Fingerprint cache for avoiding re-parsing
         )
@@ -501,20 +505,35 @@ class PytestDiffPlugin:
             # Even a failed test can warm a cache used by the next test.
             self._record_test(report.nodeid)
         finally:
-            self.cov.erase()
             self._test_file = ""
+
+    def _take_coverage(self) -> dict[str, list[int]]:
+        """Drain this test's lines while retaining the collector's file filters."""
+        data = self.cov.get_data()
+        files = data.measured_files()
+        try:
+            return {
+                filename: lines
+                for filename in files
+                if filename.endswith(".py") and (lines := data.lines(filename))
+            }
+        finally:
+            # Some coverage.py versions reset the file index on erase() but
+            # retain its SQLite rows in memory. Drop those rows first.
+            purge = getattr(data, "purge_files", None)
+            if purge is not None and files:
+                purge(files)
+            self._tests_since_reset += 1
+            if purge is None or self._tests_since_reset >= _COLLECTOR_RESET_INTERVAL:
+                self.cov.erase()
+                self._tests_since_reset = 0
+            else:
+                data.erase()
 
     def _record_test(self, nodeid: str) -> None:
         duration = time.monotonic() - self._started
         root = str(get_rootdir(self.config))
-        data = self.cov.get_data()
-        # Coverage already returns canonical absolute paths. Rust filters the
-        # project and test scope, so avoid resolving each file again per test.
-        coverage_map = {
-            filename: lines
-            for filename in data.measured_files()
-            if filename.endswith(".py") and (lines := data.lines(filename))
-        }
+        coverage_map = self._take_coverage()
         fingerprints, untracked_cache = _core.process_coverage_with_shared(
             coverage_map,
             root,

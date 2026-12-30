@@ -7,7 +7,7 @@ from runpy import run_path
 # coverage.tracer inside each fixture loses its CTracer on Python 3.9.
 from coverage import CoverageData
 
-from pytest_difftest.plugin import PytestDiffPlugin
+from pytest_difftest.plugin import _COLLECTOR_RESET_INTERVAL, PytestDiffPlugin
 
 
 def _measure(pytester, root: Path, module: Path) -> CoverageData:
@@ -50,3 +50,28 @@ def test_coverage_excludes_the_local_virtual_environment(pytester, monkeypatch):
     data = _measure(pytester, pytester.path, executed)
 
     assert {Path(f) for f in data.measured_files()} == {executed.resolve()}
+
+
+def test_repeated_calls_stay_isolated_across_collector_resets(pytester):
+    rules = pytester.makepyfile(rules="def left(): return 1\n\ndef right(): return 2")
+    pairs = _COLLECTOR_RESET_INTERVAL + 1
+    pytester.makepyfile(
+        test_rules=f"""
+            import pytest
+            from rules import left, right
+
+            @pytest.mark.parametrize("index", range({2 * pairs}))
+            def test_rule(index):
+                if index % 2:
+                    assert right() == 2
+                else:
+                    assert left() == 1
+        """
+    )
+    pytester.runpytest_subprocess("--diff-baseline", "--diff-batch-size=1000").assert_outcomes(
+        passed=2 * pairs
+    )
+    rules.write_text(rules.read_text().replace("return 1", "return 100"))
+    # Missing a repeated call loses a failure. Leaking a previous test's
+    # lines also selects a passing case from the other half of the suite.
+    pytester.runpytest_subprocess("--diff").assert_outcomes(failed=pairs, deselected=pairs)
