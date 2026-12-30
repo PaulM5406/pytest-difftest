@@ -1,47 +1,79 @@
-"""Abstract base class for remote baseline storage."""
+"""Abstract base class and cache helpers for remote baseline storage."""
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Iterator
 
 
 class StorageAuthenticationError(Exception):
     """Raised when remote storage credentials are missing or invalid."""
 
 
+def file_version(path: Path) -> str:
+    """Identify a file revision, including replacements preserving the original mtime."""
+    stat = path.stat()
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+
+def cached_tag(path: Path, source: str) -> str | None:
+    """A sidecar is valid only for the exact cached file and source it describes."""
+    try:
+        version, url, tag = json.loads(path.with_suffix(path.suffix + ".etag").read_text())
+        if url == source and version == file_version(path) and isinstance(tag, str):
+            return tag
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def save_tag(path: Path, source: str, tag: str) -> None:
+    path.with_suffix(path.suffix + ".etag").write_text(
+        json.dumps([file_version(path), source, tag])
+    )
+
+
+@contextmanager
+def atomic_destination(path: Path) -> Iterator[Path]:
+    """Only publish a completed transfer, even if a stream fails partway through."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / "download"
+        yield staged
+        staged.replace(path)
+
+
 class BaselineStorage(ABC):
     """Interface for uploading/downloading baseline DB files."""
 
+    url: str
+
     @abstractmethod
     def upload(self, local_path: Path, remote_key: str) -> None:
-        """Upload a local file to remote storage.
-
-        Raises on failure.
-        """
+        """Upload a local file to remote storage. Raise on failure."""
 
     @abstractmethod
     def download(self, remote_key: str, local_path: Path) -> bool:
-        """Download a remote file to a local path.
-
-        Returns ``True`` if a new file was downloaded, ``False`` if the
-        cached copy is already up-to-date (ETag / mtime match).
-
-        Raises on failure (other than cache-hit).
-        """
+        """Return True on download, False on a cache hit. Raise on failure."""
 
     def list_baselines(self, prefix: str = "") -> list[str]:
-        """List all .db files under a prefix.
-
-        Override in subclasses that support prefix listing.
-        Default implementation returns empty list.
-        """
+        """List all .db files under a prefix."""
         return []
+
+    def _relative_key(self, key: str) -> str:
+        return key
 
     def download_all(self, local_dir: Path, prefix: str = "") -> list[Path]:
-        """Download all .db files from the configured prefix to local_dir.
-
-        Override in subclasses that support bulk downloads.
-        Default implementation returns empty list.
-        """
-        return []
+        """Preserve distinct inputs with matching filenames without copying remote paths."""
+        downloaded: list[Path] = []
+        for index, key in enumerate(self.list_baselines(prefix)):
+            path = local_dir / Path(key).name
+            if path.exists():
+                path = local_dir / str(index) / path.name
+            self.download(self._relative_key(key), path)
+            downloaded.append(path)
+        return downloaded

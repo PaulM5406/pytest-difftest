@@ -10,10 +10,17 @@ the cached DB so we can skip re-downloading unchanged baselines.
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from pytest_difftest.storage.base import BaselineStorage, StorageAuthenticationError
+from pytest_difftest.storage.base import (
+    BaselineStorage,
+    StorageAuthenticationError,
+    atomic_destination,
+    cached_tag,
+    save_tag,
+)
 
 
 class S3Storage(BaselineStorage):
@@ -23,6 +30,7 @@ class S3Storage(BaselineStorage):
     """
 
     def __init__(self, url: str) -> None:
+        self.url = url
         # Parse s3://bucket/prefix/
         without_scheme = url.removeprefix("s3://")
         parts = without_scheme.split("/", 1)
@@ -44,6 +52,9 @@ class S3Storage(BaselineStorage):
 
     def _s3_key(self, remote_key: str) -> str:
         return f"{self.prefix}{remote_key}"
+
+    def _relative_key(self, key: str) -> str:
+        return key.removeprefix(self.prefix)
 
     def _check_auth_error(self, exc: Exception, context: str) -> None:
         """Raise ``StorageAuthenticationError`` if *exc* is an AWS auth failure."""
@@ -74,12 +85,8 @@ class S3Storage(BaselineStorage):
 
     def download(self, remote_key: str, local_path: Path) -> bool:
         s3_key = self._s3_key(remote_key)
-        etag_path = local_path.with_suffix(local_path.suffix + ".etag")
-
-        # Read cached ETag if available
-        cached_etag: str | None = None
-        if etag_path.exists() and local_path.exists():
-            cached_etag = etag_path.read_text().strip()
+        source = f"s3://{self.bucket}/{s3_key}"
+        cached_etag = cached_tag(local_path, source)
 
         # Conditional GET — skip download if ETag matches
         try:
@@ -96,21 +103,17 @@ class S3Storage(BaselineStorage):
             if isinstance(resp, dict):
                 code = resp.get("Error", {}).get("Code", "")
                 http = resp.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-                if code == "304" or http == 304:
+                if cached_etag and (code == "304" or http == 304):
                     return False
             self._check_auth_error(exc, f"for s3://{self.bucket}/{s3_key}")
             raise
 
-        # Write file and save ETag
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(local_path, "wb") as f:
-            for chunk in response["Body"].iter_chunks():
-                f.write(chunk)
+        with closing(response["Body"]) as body, atomic_destination(local_path) as staged:
+            with staged.open("wb") as stream:
+                for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+                    stream.write(chunk)
 
-        new_etag = response.get("ETag", "")
-        if new_etag:
-            etag_path.write_text(new_etag)
-
+        save_tag(local_path, source, response.get("ETag", ""))
         return True
 
     def list_baselines(self, prefix: str = "") -> list[str]:
@@ -141,25 +144,3 @@ class S3Storage(BaselineStorage):
             raise
 
         return keys
-
-    def download_all(self, local_dir: Path, prefix: str = "") -> list[Path]:
-        """Download all .db files from the configured prefix to local_dir.
-
-        Args:
-            local_dir: Local directory to download files to.
-            prefix: Additional prefix to append to the storage prefix.
-
-        Returns:
-            List of local file paths that were downloaded.
-        """
-        keys = self.list_baselines(prefix)
-        downloaded: list[Path] = []
-
-        for key in keys:
-            # Use the filename from the key
-            filename = Path(key).name
-            local_path = local_dir / filename
-            self.client.download_file(self.bucket, key, str(local_path))
-            downloaded.append(local_path)
-
-        return downloaded
