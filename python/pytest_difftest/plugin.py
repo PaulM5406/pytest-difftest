@@ -119,7 +119,7 @@ class PytestDiffPlugin:
         self._saved: set[str] = set()
         self._failed: set[str] = set()
         self._worker_error = False
-        self._shared_files: set[str] = set()
+        self._shared_calls: dict[str, set[tuple[int, str]]] = {}
         self._tracking_fixture = False
         self._test_file = ""
         self._started = 0.0
@@ -183,8 +183,7 @@ class PytestDiffPlugin:
             changed = _core.detect_changes(
                 str(self.db_path), str(get_rootdir(config)), self.scope_paths
             )
-            shared_files = set(json.loads(self.db.get_metadata("baseline_shared_files") or "[]"))
-            if changed.requires_full_run or shared_files.intersection(changed.modified):
+            if changed.requires_full_run or self._shared_code_changed(changed):
                 logger.info(
                     "pytest-difftest: Cannot narrow selection for modified files. Running all tests."
                 )
@@ -238,6 +237,18 @@ class PytestDiffPlugin:
             logger.warning("pytest-difftest: Selection failed, running all tests: %s", e)
             self._early_diff_data = None
             self.force = True
+
+    def _shared_code_changed(self, changed: _core.ChangedFiles) -> bool:
+        if not changed.modified or self.db is None:
+            return False
+        files = set(json.loads(self.db.get_metadata("baseline_shared_files") or "[]"))
+        if files.intersection(changed.modified):
+            return True
+        blocks = json.loads(self.db.get_metadata("baseline_shared_blocks") or "{}")
+        return any(
+            not set(sums).isdisjoint(blocks.get(path, ()))
+            for path, sums in changed.changed_blocks.items()
+        )
 
     @staticmethod
     def _explicit_paths(config: pytest.Config, *, partial_only: bool = False) -> set[str]:
@@ -422,8 +433,14 @@ class PytestDiffPlugin:
 
     def _finish_tracking(self) -> None:
         if _COLLECTION in self.config.stash:
-            self._shared_files.update(self.config.stash[_COLLECTION].stop())
+            tracker = self.config.stash[_COLLECTION]
+            tracker.stop()
+            self._merge_calls(tracker.calls())
             del self.config.stash[_COLLECTION]
+
+    def _merge_calls(self, observed: dict[str, set[tuple[int, str]]]) -> None:
+        for path, calls in observed.items():
+            self._shared_calls.setdefault(path, set()).update(calls)
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_fixture_setup(self, fixturedef: pytest.FixtureDef) -> Iterator[None]:
@@ -437,7 +454,8 @@ class PytestDiffPlugin:
             yield
         finally:
             self._tracking_fixture = False
-            self._shared_files.update(tracker.stop())
+            tracker.stop()
+            self._merge_calls(tracker.calls())
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> None:
@@ -501,7 +519,7 @@ class PytestDiffPlugin:
             return
         self._saved.update(output["difftest_saved"])
         self._collected.update(output["difftest_collected"])
-        self._shared_files.update(output["difftest_shared_files"])
+        self._merge_calls(output["difftest_shared_calls"])
 
     def _save_baseline(self, scheduled: int) -> None:
         assert self.db is not None
@@ -521,13 +539,22 @@ class PytestDiffPlugin:
         # A filtered shard can share a file with other shards. Keep the full
         # collection, but never let stale records override another shard's data.
         self.db.retain_test_executions(list(valid), self.python_version)
+        # Resolve source line numbers while they still correspond to this
+        # snapshot. After an edit, only checksums are stable across line shifts.
+        observed = _core.shared_checksums(
+            root, {path: list(calls) for path, calls in self._shared_calls.items()}
+        )
+        files = {path for path, checksums in observed.items() if not checksums}
+        blocks = {path: sums for path, sums in observed.items() if sums}
         if reused & valid:
-            self._shared_files.update(
-                json.loads(self.db.get_metadata("baseline_shared_files") or "[]")
-            )
+            files.update(json.loads(self.db.get_metadata("baseline_shared_files") or "[]"))
+            previous = json.loads(self.db.get_metadata("baseline_shared_blocks") or "{}")
+            for path, sums in previous.items():
+                blocks[path] = sorted(set(blocks.get(path, [])).union(sums))
         metadata = {
             "baseline_collected_nodeids": sorted(self._collected),
-            "baseline_shared_files": sorted(self._shared_files),
+            "baseline_shared_files": sorted(files),
+            "baseline_shared_blocks": blocks,
             "baseline_failed_nodeids": sorted(self._failed),
             "baseline_partial_files": sorted(self._explicit_paths(self.config, partial_only=True)),
             "baseline_scope": relative_scope_paths(self.scope_paths, root),
@@ -559,7 +586,7 @@ class PytestDiffPlugin:
                 output = getattr(self.config, "workeroutput")
                 output["difftest_saved"] = self._saved
                 output["difftest_collected"] = self._collected
-                output["difftest_shared_files"] = self._shared_files
+                output["difftest_shared_calls"] = self._shared_calls
                 return
             save = (
                 self.baseline

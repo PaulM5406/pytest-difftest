@@ -117,3 +117,19 @@ def test_conflicting_watched_inputs_rejected(tmp_path):
     with pytest.raises(RuntimeError, match="watch_digest"):
         db.merge_baseline_from(str(path))
     assert db.get_metadata("watch_digest") == "old"
+
+
+def test_shared_calls_in_different_shards_are_combined(tmp_path):
+    import json
+
+    target = _core.PytestDiffDatabase(str(tmp_path / "target.db"))
+    fp = _fingerprint(tmp_path, 1)
+    for i in (0, 1):
+        path = tmp_path / f"part{i}.db"
+        shard = _shard(path, fp)
+        shard.set_metadata("baseline_shared_blocks", json.dumps({"service.py": [i, 42]}))
+        shard.close()
+        target.merge_baseline_from(str(path))
+    assert json.loads(target.get_metadata("baseline_shared_blocks") or "{}") == {
+        "service.py": [0, 1, 42]
+    }

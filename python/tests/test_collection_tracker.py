@@ -36,6 +36,7 @@ def test_track_import_time_calls_only(tmp_path, monkeypatch, legacy):
         for name in ("config", "rules", "simple"):
             sys.modules.pop(name, None)
     assert paths == {"rules.py"}
+    assert tracker.calls() == {"rules.py": {(1, "price")}}
     assert tracker.stop() == paths
 
 
@@ -64,6 +65,7 @@ def test_skip_nested_environment_and_sibling_project(tmp_path, monkeypatch):
     finally:
         files = tracker.stop()
     assert files == {"pkg/logic.py"}
+    assert tracker.calls() == {"pkg/logic.py": {(1, "run")}}
 
 
 def test_does_not_replace_or_clear_another_profiler(tmp_path, monkeypatch):
@@ -100,3 +102,50 @@ def test_monitoring_clients_do_not_interfere(tmp_path):
     finally:
         for tracker in trackers:
             tracker.stop()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_signatures_disambiguate_methods_and_nested_functions(tmp_path, monkeypatch, legacy):
+    if legacy:
+        monkeypatch.setattr(_collection, "_monitoring", None)
+    source = (
+        "def identity(fn): return fn\n"
+        "class First:\n"
+        "    @staticmethod\n"
+        "    @identity\n"
+        "    def price():\n"
+        "        def nested(): return 42\n"
+        "        return nested()\n"
+        "class Second:\n"
+        "    def price(self): return 12\n"
+        "def unused(): return 4\n"
+        "First.price()\n"
+        "First.price()\n"
+        "Second().price()"
+    )
+    tracker = CollectionTracker(tmp_path)
+    assert tracker.start()
+    try:
+        exec(compile(source, str(tmp_path / "module.py"), "exec"), {})
+    finally:
+        assert tracker.stop() == {"module.py"}
+    assert tracker.calls() == {
+        "module.py": {(1, "identity"), (3, "price"), (6, "nested"), (9, "price")}
+    }
+    assert tracker.start()
+    assert tracker.stop() == set()
+    assert tracker.calls() == {}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="deferred annotation evaluation")
+def test_annotating_a_function_does_not_count_as_calling_it(tmp_path):
+    source = (
+        "def kind(): return int\ndef price(amount: kind()): return amount\nprice.__annotations__"
+    )
+    tracker = CollectionTracker(tmp_path)
+    assert tracker.start()
+    try:
+        exec(compile(source, str(tmp_path / "module.py"), "exec", dont_inherit=True), {})
+    finally:
+        tracker.stop()
+    assert tracker.calls() == {"module.py": {(1, "kind"), (2, "__annotate__")}}

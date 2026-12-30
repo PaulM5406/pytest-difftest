@@ -773,6 +773,15 @@ impl PytestDiffDatabase {
 
         for (key, incoming, existing) in rows {
             let value = match (key.as_str(), existing) {
+                ("baseline_shared_blocks", Some(current)) => {
+                    type Shared =
+                        std::collections::BTreeMap<String, std::collections::BTreeSet<i32>>;
+                    let mut blocks: Shared = serde_json::from_str(&current)?;
+                    for (file, sums) in serde_json::from_str::<Shared>(&incoming)? {
+                        blocks.entry(file).or_default().extend(sums);
+                    }
+                    serde_json::to_string(&blocks)?
+                }
                 (
                     "baseline_scope"
                     | "baseline_collected_nodeids"

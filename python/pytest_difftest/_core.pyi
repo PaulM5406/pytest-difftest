@@ -97,6 +97,9 @@ class FingerprintCache:
 
 def calculate_fingerprint(path: str, project_root: str | None = None) -> Fingerprint: ...
 def detect_changes(db_path: str, project_root: str, scope_paths: list[str]) -> ChangedFiles: ...
+def shared_checksums(
+    root: str, calls: dict[str, list[tuple[int, str]]]
+) -> dict[str, list[int]]: ...
 def process_coverage_data(
     coverage_data: dict[str, list[int]],
     project_root: str,

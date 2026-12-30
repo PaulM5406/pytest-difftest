@@ -552,6 +552,62 @@ fn find_changed_checksums(old_checksums: &[i32], new_checksums: &[i32]) -> Vec<i
         .collect()
 }
 
+/// Match code objects started during collection or shared fixture setup
+/// to the same checksums as change detection. An empty result for a file
+/// means the caller must invalidate the full scope on any edit to it.
+#[pyfunction]
+pub fn shared_checksums(
+    root: &str,
+    calls: HashMap<String, Vec<(usize, String)>>,
+) -> HashMap<String, Vec<i32>> {
+    calls
+        .into_par_iter()
+        .map(|(filename, locations)| {
+            let path = Path::new(root).join(&filename);
+            let matches = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|code| parse_module_internal(&code).ok())
+                .and_then(|blocks| match_calls(&blocks, &locations))
+                .unwrap_or_default();
+            (filename, matches)
+        })
+        .collect()
+}
+
+fn match_calls(blocks: &[Block], calls: &[(usize, String)]) -> Option<Vec<i32>> {
+    let mut result = Vec::new();
+    for (line, name) in calls {
+        let functions = blocks.iter().filter(|b| {
+            matches!(b.block_type.as_str(), "function" | "async_function")
+                && b.start_line <= *line
+                && *line <= b.end_line
+        });
+        // co_firstlineno includes decorators. Nested functions and synthetic
+        // comprehensions are also covered by their enclosing function.
+        let mut matched = false;
+        for block in functions {
+            if block.name == *name || name.starts_with('<') || name == "__annotate__" {
+                result.push(block.checksum);
+                matched = true;
+            }
+        }
+        if !matched {
+            match name.as_str() {
+                // Top-level expressions and annotation thunks are represented
+                // by the module checksum, which includes class attributes.
+                "__annotate__" | "<lambda>" | "<genexpr>" | "<listcomp>" | "<dictcomp>"
+                | "<setcomp>" => {
+                    result.push(blocks.first()?.checksum);
+                }
+                _ => return None,
+            }
+        }
+    }
+    result.sort_unstable();
+    result.dedup();
+    Some(result)
+}
+
 /// Process coverage data and return filtered fingerprints
 ///
 /// This function does the heavy lifting of coverage processing in Rust with

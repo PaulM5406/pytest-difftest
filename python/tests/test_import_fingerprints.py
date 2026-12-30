@@ -121,3 +121,53 @@ def test_calls_from_other_modules_before_test_execution(pytester, workers, consu
     pytester.runpytest_subprocess("--diff-baseline", *workers).assert_outcomes(passed=2)
     rules.write_text("def rate(): return 180")
     pytester.runpytest_subprocess("--diff", *workers).assert_outcomes(failed=1, passed=1)
+
+
+@pytest.mark.parametrize("workers", [(), ("-n", "2")])
+def test_collection_and_runtime_calls_in_one_file_are_independent(pytester, workers):
+    service = pytester.makepyfile(
+        service="""
+        def initial(): return 10
+        def price(): return 17
+    """
+    )
+    pytester.makepyfile(
+        settings="from service import initial\nDEFAULT = initial()",
+        test_price="""
+        from service import price
+        from settings import DEFAULT
+        def test_default(): assert DEFAULT == 10
+        def test_price(): assert price() == 17
+        """,
+    )
+    pytester.runpytest_subprocess("--diff-baseline", *workers).assert_outcomes(passed=2)
+    service.write_text("\n\n" + service.read_text().replace("17", "180"))
+    pytester.runpytest_subprocess("--diff", *workers).assert_outcomes(failed=1)
+    service.write_text(service.read_text().replace("10", "110"))
+    pytester.runpytest_subprocess("--diff", *workers).assert_outcomes(failed=2)
+
+
+def test_shared_call_mapping_handles_decorators_generated_code_and_fallback(tmp_path):
+    module = tmp_path / "module.py"
+    source = (
+        "class A:\n"
+        "    @staticmethod\n"
+        "    def value(): return 1\n"
+        "class B:\n"
+        "    def value(self): return 2\n"
+        "    def nested(self):\n"
+        "        def inner(): return 3\n"
+        "        return inner()\n"
+    )
+    module.write_text(source)
+    blocks = _core.parse_module(source)
+
+    def match(line, name):
+        return _core.shared_checksums(str(tmp_path), {"module.py": [(line, name)]})["module.py"]
+
+    assert match(2, "value") == [blocks[2].checksum]
+    assert match(5, "value") == [blocks[4].checksum]
+    assert blocks[6].checksum in match(7, "inner")
+    assert match(1, "__annotate__") == [blocks[0].checksum]
+    assert match(5, "unknown") == []
+    assert _core.shared_checksums(str(tmp_path), {"gone.py": [(2, "f")]}) == {"gone.py": []}
