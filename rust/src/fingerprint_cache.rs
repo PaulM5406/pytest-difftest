@@ -8,9 +8,8 @@ use lru::LruCache;
 use parking_lot::RwLock;
 use pyo3::prelude::*;
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 use crate::fingerprint::calculate_fingerprint_internal;
 use crate::types::Fingerprint;
@@ -19,6 +18,12 @@ use crate::types::Fingerprint;
 /// Set to 100,000 to support large codebases while limiting memory usage
 /// At ~5KB per fingerprint, this caps cache at ~500MB worst case
 const DEFAULT_MAX_SIZE: usize = 100_000;
+
+struct CachedFile {
+    modified: SystemTime,
+    length: u64,
+    fingerprint: Arc<Fingerprint>,
+}
 
 /// In-memory cache for fingerprints
 ///
@@ -30,8 +35,7 @@ const DEFAULT_MAX_SIZE: usize = 100_000;
 /// used entry is automatically evicted on insert.
 #[pyclass(unsendable)]
 pub struct FingerprintCache {
-    // Cache: filepath -> (mtime, fingerprint)
-    cache: Arc<RwLock<LruCache<String, (f64, Fingerprint)>>>,
+    cache: RwLock<LruCache<String, CachedFile>>,
     hits: Arc<RwLock<usize>>,
     misses: Arc<RwLock<usize>>,
     max_size: usize,
@@ -46,7 +50,7 @@ impl FingerprintCache {
         let size = max_size.unwrap_or(DEFAULT_MAX_SIZE);
         let cap = NonZeroUsize::new(size).unwrap_or(NonZeroUsize::new(1).unwrap());
         Self {
-            cache: Arc::new(RwLock::new(LruCache::new(cap))),
+            cache: RwLock::new(LruCache::new(cap)),
             hits: Arc::new(RwLock::new(0)),
             misses: Arc::new(RwLock::new(0)),
             max_size: size,
@@ -60,7 +64,7 @@ impl FingerprintCache {
         let fingerprint = self
             .get_or_calculate_internal(path)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
-        Ok(fingerprint)
+        Ok((*fingerprint).clone())
     }
 
     /// Clear the cache
@@ -95,39 +99,27 @@ impl FingerprintCache {
 }
 
 impl FingerprintCache {
-    pub(crate) fn get_or_calculate_internal(&self, path: &str) -> Result<Fingerprint> {
-        let path_obj = Path::new(path);
-
-        // Get current mtime
-        let metadata = std::fs::metadata(path_obj)?;
-        let current_mtime = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)?
-            .as_secs_f64();
-
-        // Check cache (needs write lock for LRU promotion)
-        {
-            let mut cache = self.cache.write();
-            if let Some((cached_mtime, cached_fp)) = cache.get(path) {
-                // Check if mtime matches (file hasn't changed)
-                if (current_mtime - cached_mtime).abs() < 0.001 {
-                    // Cache hit!
-                    *self.hits.write() += 1;
-                    return Ok(cached_fp.clone());
-                }
+    pub(crate) fn get_or_calculate_internal(&self, path: &str) -> Result<Arc<Fingerprint>> {
+        let metadata = std::fs::metadata(path)?;
+        let modified = metadata.modified()?;
+        let length = metadata.len();
+        if let Some(entry) = self.cache.write().get(path) {
+            if entry.modified == modified && entry.length == length {
+                *self.hits.write() += 1;
+                return Ok(Arc::clone(&entry.fingerprint));
             }
         }
 
-        // Cache miss - calculate fingerprint
         *self.misses.write() += 1;
-        let fingerprint = calculate_fingerprint_internal(path)?;
-
-        // Update cache — LruCache auto-evicts when full
-        {
-            let mut cache = self.cache.write();
-            cache.put(path.to_string(), (current_mtime, fingerprint.clone()));
-        }
-
+        let fingerprint = Arc::new(calculate_fingerprint_internal(path)?);
+        self.cache.write().put(
+            path.to_string(),
+            CachedFile {
+                modified,
+                length,
+                fingerprint: Arc::clone(&fingerprint),
+            },
+        );
         Ok(fingerprint)
     }
 }

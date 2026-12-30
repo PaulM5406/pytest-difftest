@@ -9,8 +9,9 @@
 use anyhow::{Context, Result};
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
@@ -123,7 +124,6 @@ fn save_baseline_internal(
     force: bool,
 ) -> Result<usize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use std::time::Instant;
 
     let start = Instant::now();
@@ -593,7 +593,7 @@ pub fn process_coverage_data(
 }
 
 fn process_coverage_data_internal(
-    coverage_data: HashMap<String, Vec<usize>>,
+    mut coverage_data: HashMap<String, Vec<usize>>,
     project_root: &str,
     test_file: &str,
     verbose: bool,
@@ -620,7 +620,7 @@ fn process_coverage_data_internal(
 
     // Process files in parallel with rayon
     let fingerprints: Vec<Fingerprint> = coverage_data
-        .par_iter()
+        .par_iter_mut()
         .filter_map(|(filename, executed_lines)| {
             let filepath = Path::new(filename);
 
@@ -634,44 +634,27 @@ fn process_coverage_data_internal(
                 return None;
             }
 
-            // 2. Calculate fingerprint with all blocks (use cache if available)
-            let fp = match cache {
-                Some(c) => match c.get_or_calculate_internal(filename) {
-                    Ok(fp) => fp,
-                    Err(e) => {
-                        if verbose {
-                            eprintln!(
-                                "⚠ pytest-difftest: Could not fingerprint {}: {}",
-                                filename, e
-                            );
-                        }
-                        return None;
-                    }
-                },
-                None => match calculate_fingerprint_internal(filename) {
-                    Ok(fp) => fp,
-                    Err(e) => {
-                        if verbose {
-                            eprintln!(
-                                "⚠ pytest-difftest: Could not fingerprint {}: {}",
-                                filename, e
-                            );
-                        }
-                        return None;
-                    }
-                },
+            let fingerprint = match cache {
+                Some(c) => c.get_or_calculate_internal(filename),
+                None => calculate_fingerprint_internal(filename).map(Arc::new),
             };
-
-            // 3. Filter blocks to only those that were executed
-            let blocks = match &fp.blocks {
-                Some(blocks) => blocks,
-                None => return Some(fp), // No blocks info - use full fingerprint
+            let fp = match fingerprint {
+                Ok(fp) => fp,
+                Err(e) => {
+                    if verbose {
+                        eprintln!(
+                            "⚠ pytest-difftest: Could not fingerprint {}: {}",
+                            filename, e
+                        );
+                    }
+                    return None;
+                }
             };
-
-            let executed_lines_set: HashSet<usize> = executed_lines.iter().copied().collect();
-            let executed_blocks = filter_executed_blocks_rust(blocks, &executed_lines_set);
-
-            if executed_blocks.is_empty() {
+            let Some(blocks) = &fp.blocks else {
+                return Some((*fp).clone());
+            };
+            let checksums = covered_checksums(blocks, executed_lines);
+            if checksums.is_empty() {
                 if verbose {
                     eprintln!("[DEBUG] {}: No blocks executed (skipping)", filename);
                 }
@@ -682,18 +665,15 @@ fn process_coverage_data_internal(
                 eprintln!(
                     "[DEBUG] {}: {}/{} blocks executed",
                     filename,
-                    executed_blocks.len(),
+                    checksums.len(),
                     blocks.len()
                 );
             }
 
-            // 4. Create filtered fingerprint with only executed blocks
-            let filtered_checksums: Vec<i32> = executed_blocks.iter().map(|b| b.checksum).collect();
-
             Some(Fingerprint {
                 filename: make_relative(&fp.filename, project_root),
-                checksums: filtered_checksums,
-                file_hash: fp.file_hash,
+                checksums,
+                file_hash: fp.file_hash.clone(),
                 mtime: fp.mtime,
                 blocks: None, // Don't need to store full blocks in DB
             })
@@ -760,30 +740,19 @@ fn should_process_file(
     true
 }
 
-/// Filter blocks to only those where at least one line was executed
-///
-/// This implements block-level granularity in Rust for performance:
-/// - Only blocks that were actually executed are tracked as dependencies
-/// - If function_a() is never called, changing it won't re-run this test
-///
-/// # Arguments
-/// * `blocks` - List of Block objects with start_line/end_line
-/// * `executed_lines` - Set of line numbers that were executed
-///
-/// # Returns
-/// * Vec of Block objects that were executed
-fn filter_executed_blocks_rust(blocks: &[Block], executed_lines: &HashSet<usize>) -> Vec<Block> {
+/// Check the first executed line at or after each body instead of scanning
+/// every line in every block. Decorators and signatures run at import time.
+fn covered_checksums(blocks: &[Block], executed_lines: &mut [usize]) -> Vec<i32> {
+    executed_lines.sort_unstable();
     blocks
         .iter()
-        .filter(|block| {
-            // Check if any line in this block's BODY was executed.
-            // We use body_start_line instead of start_line to skip decorators
-            // and `def`/`class` signature lines, which Python executes at import
-            // time. This prevents false positives where importing a module makes
-            // all functions appear "executed".
-            (block.body_start_line..=block.end_line).any(|line| executed_lines.contains(&line))
+        .filter_map(|block| {
+            let i = executed_lines.partition_point(|&line| line < block.body_start_line);
+            executed_lines
+                .get(i)
+                .filter(|&&line| line <= block.end_line)
+                .map(|_| block.checksum)
         })
-        .cloned()
         .collect()
 }
 
@@ -837,8 +806,7 @@ mod tests {
             body_start_line: 3,
         }];
         // Only the def line (2) was executed (import-time registration)
-        let executed_lines: HashSet<usize> = [2].into_iter().collect();
-        let result = filter_executed_blocks_rust(&blocks, &executed_lines);
+        let result = covered_checksums(&blocks, &mut [2]);
         assert!(
             result.is_empty(),
             "Function with only def line covered should NOT be considered executed"
@@ -857,14 +825,13 @@ mod tests {
             body_start_line: 3,
         }];
         // Body line 3 was executed (function was actually called)
-        let executed_lines: HashSet<usize> = [2, 3].into_iter().collect();
-        let result = filter_executed_blocks_rust(&blocks, &executed_lines);
+        let result = covered_checksums(&blocks, &mut [2, 3]);
         assert_eq!(
             result.len(),
             1,
             "Function with body line covered should be considered executed"
         );
-        assert_eq!(result[0].name, "get_active_announcements");
+        assert_eq!(result[0], 111);
     }
 
     #[test]
@@ -879,8 +846,7 @@ mod tests {
             block_type: "function".to_string(),
             body_start_line: 3,
         }];
-        let executed_lines: HashSet<usize> = [1, 2].into_iter().collect();
-        let result = filter_executed_blocks_rust(&blocks, &executed_lines);
+        let result = covered_checksums(&blocks, &mut [1, 2]);
         assert!(
             result.is_empty(),
             "Decorator + def line coverage should not count as executed"
@@ -900,16 +866,14 @@ mod tests {
             body_start_line: 2, // class def line
         }];
         // Only decorator line covered → not executed
-        let executed_lines: HashSet<usize> = [1].into_iter().collect();
-        let result = filter_executed_blocks_rust(&blocks, &executed_lines);
+        let result = covered_checksums(&blocks, &mut [1]);
         assert!(
             result.is_empty(),
             "Decorated class with only decorator covered should NOT be executed"
         );
 
         // Class def line covered → executed
-        let executed_lines: HashSet<usize> = [1, 2].into_iter().collect();
-        let result = filter_executed_blocks_rust(&blocks, &executed_lines);
+        let result = covered_checksums(&blocks, &mut [1, 2]);
         assert_eq!(
             result.len(),
             1,
