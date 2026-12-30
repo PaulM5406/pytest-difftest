@@ -65,6 +65,30 @@ def test_fingerprint_cache_eviction(tmp_path):
     assert cache.max_size() == 2
 
 
+def test_coverage_batches_preserve_results_and_cache_counters(tmp_path):
+    root = str(tmp_path)
+    test = str(tmp_path / "test_module.py")
+    cache = _core.FingerprintCache()
+    files = {}
+    for i in range(120):
+        source = tmp_path / f"lib{i}.py"
+        source.write_text(f"def f(): return {i}\n")
+        files[str(source)] = [1]
+
+    def measure(paths):
+        result = _core.process_coverage_data(paths, root, test, False, [root], cache)
+        return {fp.filename: fp.checksums for fp in result}
+
+    first = measure(files)
+    assert len(first) == len(files)
+    assert measure(files) == first
+    small = dict(list(files.items())[:3])
+    assert measure(small) == {f"lib{i}.py": first[f"lib{i}.py"] for i in range(3)}
+    assert cache.stats()[:2] == (123, 120)
+    cache.clear()
+    assert cache.stats() == (0, 0, 0.0)
+
+
 def test_database_stats_empty(tmp_path):
     """New DB has test_count=0, file_count=0, baseline_count=0."""
     db_path = tmp_path / "test.db"

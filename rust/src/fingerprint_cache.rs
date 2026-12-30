@@ -8,6 +8,7 @@ use lru::LruCache;
 use parking_lot::RwLock;
 use pyo3::prelude::*;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -36,8 +37,8 @@ struct CachedFile {
 #[pyclass(unsendable)]
 pub struct FingerprintCache {
     cache: RwLock<LruCache<String, CachedFile>>,
-    hits: Arc<RwLock<usize>>,
-    misses: Arc<RwLock<usize>>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
     max_size: usize,
 }
 
@@ -51,8 +52,8 @@ impl FingerprintCache {
         let cap = NonZeroUsize::new(size).unwrap_or(NonZeroUsize::new(1).unwrap());
         Self {
             cache: RwLock::new(LruCache::new(cap)),
-            hits: Arc::new(RwLock::new(0)),
-            misses: Arc::new(RwLock::new(0)),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
             max_size: size,
         }
     }
@@ -70,14 +71,14 @@ impl FingerprintCache {
     /// Clear the cache
     pub fn clear(&self) {
         self.cache.write().clear();
-        *self.hits.write() = 0;
-        *self.misses.write() = 0;
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
     }
 
     /// Get cache statistics
     pub fn stats(&self) -> (usize, usize, f64) {
-        let hits = *self.hits.read();
-        let misses = *self.misses.read();
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
         let total = hits + misses;
         let hit_rate = if total > 0 {
             hits as f64 / total as f64
@@ -105,12 +106,12 @@ impl FingerprintCache {
         let length = metadata.len();
         if let Some(entry) = self.cache.write().get(path) {
             if entry.modified == modified && entry.length == length {
-                *self.hits.write() += 1;
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(&entry.fingerprint));
             }
         }
 
-        *self.misses.write() += 1;
+        self.misses.fetch_add(1, Ordering::Relaxed);
         let fingerprint = Arc::new(calculate_fingerprint_internal(path)?);
         self.cache.write().put(
             path.to_string(),

@@ -663,64 +663,77 @@ fn process_coverage_data_internal(
     let project_root_path = Path::new(project_root);
     let test_file_path = Path::new(test_file);
 
-    // Process files in parallel with rayon
-    let fingerprints: Vec<Fingerprint> = coverage_data
-        .par_iter_mut()
-        .filter_map(|(filename, executed_lines)| {
-            let filepath = Path::new(filename);
+    // A cold parse benefits from wide parallelism. Once the cache is warm,
+    // cap the fan-out on large pools without limiting work stealing on
+    // smaller machines. A handful of cache hits is cheaper on this thread.
+    let warm = cache.is_some_and(|cache| cache.size() > 0);
+    let workers = rayon::current_num_threads();
+    let chunk_size = if warm && workers > 8 {
+        coverage_data.len().div_ceil(8).max(4)
+    } else {
+        1
+    };
+    let process = |(filename, executed_lines): (&String, &mut Vec<usize>)| {
+        let filepath = Path::new(filename);
 
-            // 1. File filtering - only include relevant Python files
-            if !should_process_file(filepath, project_root_path, test_file_path) {
-                return None;
-            }
+        if !should_process_file(filepath, project_root_path, test_file_path) {
+            return None;
+        }
 
-            let fingerprint = match cache {
-                Some(c) => c.get_or_calculate_internal(filename),
-                None => calculate_fingerprint_internal(filename).map(Arc::new),
-            };
-            let fp = match fingerprint {
-                Ok(fp) => fp,
-                Err(e) => {
-                    if verbose {
-                        eprintln!(
-                            "⚠ pytest-difftest: Could not fingerprint {}: {}",
-                            filename, e
-                        );
-                    }
-                    return None;
-                }
-            };
-            let Some(blocks) = &fp.blocks else {
-                return Some((*fp).clone());
-            };
-            let checksums = covered_checksums(blocks, executed_lines);
-            if checksums.is_empty() {
+        let fingerprint = match cache {
+            Some(c) => c.get_or_calculate_internal(filename),
+            None => calculate_fingerprint_internal(filename).map(Arc::new),
+        };
+        let fp = match fingerprint {
+            Ok(fp) => fp,
+            Err(e) => {
                 if verbose {
-                    eprintln!("[DEBUG] {}: No blocks executed (skipping)", filename);
+                    eprintln!(
+                        "⚠ pytest-difftest: Could not fingerprint {}: {}",
+                        filename, e
+                    );
                 }
                 return None;
             }
-
+        };
+        let Some(blocks) = &fp.blocks else {
+            return Some((*fp).clone());
+        };
+        let checksums = covered_checksums(blocks, executed_lines);
+        if checksums.is_empty() {
             if verbose {
-                eprintln!(
-                    "[DEBUG] {}: {}/{} blocks executed",
-                    filename,
-                    checksums.len(),
-                    blocks.len()
-                );
+                eprintln!("[DEBUG] {}: No blocks executed (skipping)", filename);
             }
+            return None;
+        }
 
-            Some(Fingerprint {
-                filename: make_relative(&fp.filename, project_root),
-                checksums,
-                file_hash: fp.file_hash.clone(),
-                mtime: fp.mtime,
-                blocks: None, // Don't need to store full blocks in DB
-            })
+        if verbose {
+            eprintln!(
+                "[DEBUG] {}: {}/{} blocks executed",
+                filename,
+                checksums.len(),
+                blocks.len()
+            );
+        }
+
+        Some(Fingerprint {
+            filename: make_relative(&fp.filename, project_root),
+            checksums,
+            file_hash: fp.file_hash.clone(),
+            mtime: fp.mtime,
+            blocks: None, // Don't need to store full blocks in DB
         })
-        .collect();
-
-    Ok(fingerprints)
+    };
+    if workers == 1 || coverage_data.len() < 2 || (warm && coverage_data.len() < 8) {
+        return Ok(coverage_data.iter_mut().filter_map(process).collect());
+    }
+    Ok(coverage_data
+        .iter_mut()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .with_min_len(chunk_size)
+        .filter_map(process)
+        .collect())
 }
 
 /// Check if a file should be processed based on filtering rules
