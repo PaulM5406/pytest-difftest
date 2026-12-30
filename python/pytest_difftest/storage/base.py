@@ -67,13 +67,18 @@ class BaselineStorage(ABC):
     def _relative_key(self, key: str) -> str:
         return key
 
-    def download_all(self, local_dir: Path, prefix: str = "") -> list[Path]:
+    def download_all(
+        self, local_dir: Path, prefix: str = "", *, exclude_key: str | None = None
+    ) -> list[Path]:
         """Preserve distinct inputs with matching filenames without copying remote paths."""
         downloaded: list[Path] = []
         for index, key in enumerate(self.list_baselines(prefix)):
+            relative_key = self._relative_key(key)
+            if relative_key == exclude_key:
+                continue
             path = local_dir / Path(key).name
             if path.exists():
                 path = local_dir / str(index) / path.name
-            self.download(self._relative_key(key), path)
+            self.download(relative_key, path)
             downloaded.append(path)
         return downloaded

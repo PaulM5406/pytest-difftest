@@ -201,7 +201,9 @@ pytest-difftest merge output.db s3://bucket/run-123/
 pytest-difftest merge s3://bucket/baseline.db s3://bucket/run-123/
 ```
 
-Output and inputs can be local paths, directories, or remote URLs. Directories collect all `.db` files; remote prefixes ending with `/` download all `.db` files.
+Output and inputs can be local paths, directories, or remote URLs. Directories
+and remote prefixes ending with `/` collect `.db` files, excluding the previous
+output. An empty input directory or prefix fails the merge.
 
 ### CLI: `pytest-difftest inspect`
 

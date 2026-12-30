@@ -14,14 +14,14 @@ def _is_remote_url(path: str) -> bool:
     return path.startswith("s3://") or path.startswith("file://")
 
 
-def _resolve_inputs(inputs: list[str], temp_dir: Path, output: Path | None) -> list[str]:
+def _resolve_inputs(inputs: list[str], temp_dir: Path, output: Path | str) -> list[str]:
     """Resolve all shards before merging. An empty prefix is a missing input."""
     from pytest_difftest._storage_ops import download_remote_databases
 
     local_paths: list[str] = []
     for index, value in enumerate(inputs):
         if _is_remote_url(value):
-            files = download_remote_databases(value, temp_dir / str(index))
+            files = download_remote_databases(value, temp_dir / str(index), exclude=output)
             print(f"Downloaded {len(files)} database(s) from {value}")
         elif Path(value).is_dir():
             files = sorted(p for p in Path(value).glob("*.db") if p.resolve() != output)
@@ -41,6 +41,7 @@ def merge_databases(output: str, inputs: list[str], *, expected_commit: str | No
     """Merge a fresh snapshot and publish it only after every input succeeds."""
     from pytest_difftest._core import PytestDiffDatabase
     from pytest_difftest._storage_ops import upload_to_remote
+    from pytest_difftest.storage.local import LocalStorage
 
     if not inputs:
         print("Error: At least one input database required", file=sys.stderr)
@@ -51,7 +52,10 @@ def merge_databases(output: str, inputs: list[str], *, expected_commit: str | No
         # Keep the staged output on the destination filesystem for atomic replacement.
         parent = destination.parent if destination else None
         with tempfile.TemporaryDirectory(dir=parent) as temp:
-            local_inputs = _resolve_inputs(inputs, Path(temp), destination)
+            target = destination or output
+            if output.startswith("file://"):
+                target = LocalStorage(output).root
+            local_inputs = _resolve_inputs(inputs, Path(temp), target)
             staged = Path(temp) / "merged.db"
             db = PytestDiffDatabase(str(staged))
             try:

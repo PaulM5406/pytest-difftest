@@ -232,3 +232,47 @@ def test_reused_storage_respects_new_url(tmp_path):
     assert init_storage(storage, two).root == tmp_path / "two"
     with pytest.raises(ValueError):
         init_storage(storage, "unsupported://host/")
+
+
+@pytest.mark.parametrize("input_uri,output_uri", [(True, True), (True, False), (False, True)])
+def test_merge_empty_prefix_cannot_republish_previous_output(tmp_path, input_uri, output_uri):
+    folder = tmp_path / "with spaces"
+    out = _snapshot(folder / "merged result.db", "old")
+    original = out.read_bytes()
+    source = folder.as_uri() + "/" if input_uri else str(folder)
+    destination = out.as_uri() if output_uri else str(out)
+
+    assert merge_databases(destination, [source]) == 1
+    assert out.read_bytes() == original
+
+
+def test_merge_file_prefix_skips_only_exact_output(tmp_path):
+    folder = tmp_path / "shards"
+    _snapshot(folder / "one" / "job.db", "one")
+    _snapshot(folder / "two" / "job.db", "two")
+    out = _snapshot(folder / "result" / "job.db", "old")
+
+    assert merge_databases(out.as_uri(), [folder.as_uri() + "/"]) == 0
+    assert _files(out) == 2
+
+
+def test_merge_s3_prefix_skips_only_exact_output(tmp_path):
+    moto = pytest.importorskip("moto")
+    import boto3
+
+    with moto.mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="test-bucket")
+        prefix = "s3://test-bucket/shards/"
+        output = prefix + "result/job.db"
+        client.put_object(Bucket="test-bucket", Key="shards/result/job.db", Body=b"old")
+        for key in ["one", "two"]:
+            path = _snapshot(tmp_path / f"{key}.db", key)
+            client.put_object(
+                Bucket="test-bucket", Key=f"shards/{key}/job.db", Body=path.read_bytes()
+            )
+
+        assert merge_databases(output, [prefix]) == 0
+        out = tmp_path / "out.db"
+        client.download_file("test-bucket", "shards/result/job.db", str(out))
+        assert _files(out) == 2

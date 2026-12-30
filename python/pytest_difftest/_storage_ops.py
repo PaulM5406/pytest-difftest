@@ -13,6 +13,7 @@ from urllib.parse import unquote
 
 from pytest_difftest.storage import get_storage
 from pytest_difftest.storage.base import file_version
+from pytest_difftest.storage.local import LocalStorage
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -34,12 +35,21 @@ def parse_remote_url(url: str) -> tuple[str, str]:
     return (url, "")
 
 
-def download_remote_databases(remote_url: str, dest_dir: Path) -> list[Path]:
+def download_remote_databases(
+    remote_url: str, dest_dir: Path, *, exclude: Path | str | None = None
+) -> list[Path]:
     """Download a single remote object or all databases under an explicit prefix."""
     base_url, key = parse_remote_url(remote_url)
     storage = init_storage(None, base_url)
     if not key:
-        return storage.download_all(dest_dir)
+        # Compare full keys before staging, since shards can share a filename.
+        exclude_key = None
+        if isinstance(storage, LocalStorage):
+            if isinstance(exclude, Path) and exclude.is_relative_to(storage.root):
+                exclude_key = str(exclude.relative_to(storage.root))
+        elif isinstance(exclude, str) and exclude.startswith(base_url):
+            exclude_key = exclude.removeprefix(base_url)
+        return storage.download_all(dest_dir, exclude_key=exclude_key)
 
     path = dest_dir / "input.db"
     storage.download(key, path)
