@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [v0.4.1] - 2026-12-30
+
 ### Changed
 
 - Reuse coverage collectors across short batches of tests while clearing each test's line data. Older coverage.py versions without file purging keep the previous behavior.
