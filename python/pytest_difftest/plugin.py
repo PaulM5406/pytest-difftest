@@ -22,7 +22,6 @@ from pytest_difftest._config import (
     check_scope_mismatch,
     database_path,
     get_config_value,
-    get_rootdir,
     get_scope_paths,
     get_workerinput,
     relative_scope_paths,
@@ -186,7 +185,7 @@ class PytestDiffPlugin:
 
             start = time.monotonic()
             changed = _core.detect_changes(
-                str(self.db_path), str(get_rootdir(config)), self.scope_paths
+                str(self.db_path), str(config.rootpath), self.scope_paths
             )
             if changed.requires_full_run or self._shared_code_changed(changed):
                 logger.info(
@@ -263,7 +262,7 @@ class PytestDiffPlugin:
 
     @staticmethod
     def _explicit_paths(config: pytest.Config, *, partial_only: bool = False) -> set[str]:
-        root = get_rootdir(config)
+        root = config.rootpath
         paths = set()
         for arg in config.args:
             path, separator, _ = arg.partition("::")
@@ -329,7 +328,7 @@ class PytestDiffPlugin:
                             self.remote_key,
                             self.db,
                             self.db_path,
-                            str(get_rootdir(config)),
+                            str(config.rootpath),
                             logger,
                             expected_commit=self.expected_commit,
                         )
@@ -347,7 +346,7 @@ class PytestDiffPlugin:
                 self.db.set_metadata("remote_baseline_etag", "")
                 # Fingerprint the inputs before testing them. A second hash pass
                 # at the end prevents publishing edits made during the run.
-                root = str(get_rootdir(config))
+                root = str(config.rootpath)
                 self._baseline_commit = get_git_commit_sha(root)
                 started = time.monotonic()
                 self._baseline_count = _core.save_baseline(
@@ -367,7 +366,7 @@ class PytestDiffPlugin:
         # "source" makes get_data() scan the project after every test. Recent
         # coverage versions also treat literal brackets as a glob in "source".
         # For special paths use coverage's defaults and let Rust filter by root.
-        root = get_rootdir(config).resolve()
+        root = config.rootpath.resolve()
         prefix = Path(sys.prefix).resolve()
         local_env = root in prefix.parents
         use_glob = not any(char in str(prefix if local_env else root) for char in "*?[]")
@@ -401,15 +400,11 @@ class PytestDiffPlugin:
             return None
 
         try:
-            rel = collection_path.relative_to(get_rootdir(config)).as_posix()
+            rel = collection_path.relative_to(config.rootpath).as_posix()
         except ValueError:
             return None
 
-        # Only skip test files (non-test .py files are not collected anyway)
-        if not self._is_test_file(rel):
-            return None
-
-        if rel in self._early_diff_data["ignored_files"]:
+        if rel in self._early_diff_data["ignored_files"] and self._is_test_file(rel):
             return True
 
         return None
@@ -532,7 +527,7 @@ class PytestDiffPlugin:
 
     def _record_test(self, nodeid: str) -> None:
         duration = time.monotonic() - self._started
-        root = str(get_rootdir(self.config))
+        root = str(self.config.rootpath)
         coverage_map = self._take_coverage()
         fingerprints, untracked_cache = _core.process_coverage_with_shared(
             coverage_map,
@@ -575,7 +570,7 @@ class PytestDiffPlugin:
     def _save_baseline(self, scheduled: int, exitstatus: int) -> None:
         assert self.db is not None
         start = time.monotonic()
-        root = str(get_rootdir(self.config))
+        root = str(self.config.rootpath)
         changed = _core.detect_changes(str(self.db_path), root, self.scope_paths)
         if (
             changed.has_changes()

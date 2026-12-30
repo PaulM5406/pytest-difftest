@@ -17,15 +17,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("pytest_difftest")
 
 
-def get_rootdir(config: pytest.Config) -> Path:
-    """Get pytest rootdir from config.
-
-    pytest adds `rootdir` dynamically at runtime, so we use getattr
-    to avoid type checker complaints about the missing attribute.
-    """
-    return Path(getattr(config, "rootdir"))
-
-
 def get_workerinput(config: pytest.Config) -> dict[str, Any]:
     """Get xdist workerinput dict from config.
 
@@ -88,7 +79,7 @@ def get_scope_paths(config: pytest.Config) -> list[str]:
     If no args provided, track the entire rootdir.
     """
     if not config.args:
-        return [str(get_rootdir(config).resolve())]
+        return [str(config.rootpath.resolve())]
 
     scope_paths: list[str] = []
     for arg in config.args:
@@ -106,7 +97,7 @@ def get_scope_paths(config: pytest.Config) -> list[str]:
         except (OSError, RuntimeError):
             pass
 
-    return scope_paths if scope_paths else [str(get_rootdir(config).resolve())]
+    return scope_paths if scope_paths else [str(config.rootpath.resolve())]
 
 
 def is_subpath(child: Path, parent: Path) -> bool:
@@ -155,7 +146,7 @@ def check_scope_mismatch(
     except (json.JSONDecodeError, TypeError):
         return False
 
-    rootdir = str(get_rootdir(config))
+    rootdir = str(config.rootpath)
     current_scope = relative_scope_paths(scope_paths, rootdir)
 
     if sorted(baseline_scope) == sorted(current_scope):
