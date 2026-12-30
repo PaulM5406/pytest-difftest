@@ -112,6 +112,9 @@ Changes to module-level statements, class attributes, signatures, `conftest.py`,
 Python helpers under `test/` and `tests/` also run the requested scope. The plugin fingerprints
 test modules outside the requested scope because they can export fixtures or helpers.
 Unsupported Python syntax falls back to a file hash. Editing such a file triggers a full run.
+Before narrowing selection the plugin also checks changed modules with Python's compiler.
+It runs the full scope for directory links that can hide code or recorded dependencies
+outside the index, such as a helper imported from a hidden project directory.
 Edits to watched inputs or Python code during baseline generation invalidate the snapshot.
 
 The first test to import a module or populate a cache can compute values that later

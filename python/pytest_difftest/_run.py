@@ -47,6 +47,7 @@ def _unaffected(config: pytest.Config, args: list[str]) -> int:
             or meta.get("baseline_python") != PYTHON_VERSION
             or meta.get("baseline_failed_nodeids") != "[]"
             or meta.get("baseline_partial_files") != "[]"
+            or meta.get("baseline_untracked_files") != "[]"
         ):
             return 0
         collected = set(json.loads(meta["baseline_collected_nodeids"]))

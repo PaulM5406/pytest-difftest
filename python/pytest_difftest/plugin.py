@@ -176,6 +176,9 @@ class PytestDiffPlugin:
             if self.db.get_metadata("watch_digest") != self._watch_digest:
                 logger.info("pytest-difftest: Watched inputs changed. Running all tests.")
                 return
+            if json.loads(self.db.get_metadata("baseline_untracked_files") or "[]"):
+                logger.info("pytest-difftest: Dependencies outside the scan. Running all tests.")
+                return
 
             start = time.monotonic()
             changed = _core.detect_changes(
@@ -186,6 +189,12 @@ class PytestDiffPlugin:
                     "pytest-difftest: Cannot narrow selection for modified files. Running all tests."
                 )
                 return
+
+            # An AST can contain invalid control flow (e.g. break outside a
+            # loop). A syntax error in an unused function still breaks imports.
+            for name in changed.modified:
+                path = config.rootpath / name
+                compile(path.read_bytes(), str(path), "exec", dont_inherit=True)
 
             recorded = set(self.db.get_recorded_tests())
             failed = set(json.loads(self.db.get_metadata("baseline_failed_nodeids") or "[]"))
@@ -580,12 +589,24 @@ class PytestDiffPlugin:
             # --lf can prune siblings before collection. --pyargs resolves
             # dotted names to files that cannot be inferred from argv alone.
             partial.update(node.partition("::")[0] for node in self._collected)
+        observed_paths = (
+            files | set(self._shared_blocks) | {nid.partition("::")[0] for nid in valid}
+        )
+        untracked = self.db.untracked_files(observed_paths)
+        if untracked:
+            logger.warning(
+                "pytest-difftest: %s dependencies outside the source scan (first: %s). "
+                "Selection will run the full scope.",
+                len(untracked),
+                untracked[0],
+            )
         metadata = {
             "baseline_collected_nodeids": sorted(self._collected),
             "baseline_shared_files": sorted(files),
             "baseline_shared_blocks": {k: sorted(v) for k, v in self._shared_blocks.items()},
             "baseline_failed_nodeids": sorted(self._failed),
             "baseline_partial_files": sorted(partial),
+            "baseline_untracked_files": untracked,
             "baseline_scope": relative_scope_paths(self.scope_paths, root),
         }
         for key, value in metadata.items():
@@ -599,6 +620,7 @@ class PytestDiffPlugin:
             or not valid
             or valid != self._collected
             or partial
+            or untracked
             or self._failed
             or not static_collection(self.config, watched)
         ):

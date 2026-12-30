@@ -152,6 +152,16 @@ pub(crate) fn parse_module_internal(source: &str) -> Result<Vec<Block>> {
 
     // Keep block zero for code that can run before test coverage starts.
     let mut import_code = ImportCode::default();
+    // Python interprets an encoding declaration on the first two lines
+    // before parsing the module. The AST alone discards these comments.
+    for (index, line) in source.lines().take(2).enumerate() {
+        if line.trim_start().starts_with('#')
+            && (line.contains("coding:") || line.contains("coding="))
+        {
+            import_code.hash.update(&[index as u8]);
+            import_code.record(line);
+        }
+    }
     import_code.visit(source, &parsed, None);
     let module_checksum = import_code.checksum();
     let line_count = source.lines().count();

@@ -319,6 +319,13 @@ impl PytestDiffDatabase {
         })
     }
 
+    /// Include observed dependencies in excluded directories, where the normal
+    /// source walk cannot detect edits. Ignore unused fingerprints of old runs.
+    fn untracked_files(&self, observed: HashSet<String>) -> PyResult<Vec<String>> {
+        self.untracked_files_internal(observed)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
     /// Get stored fingerprint for a file
     fn get_fingerprint(&self, filename: &str) -> PyResult<Option<Fingerprint>> {
         self.get_fingerprint_internal(filename).map_err(|e| {
@@ -657,6 +664,25 @@ impl PytestDiffDatabase {
         Ok(tests)
     }
 
+    fn untracked_files_internal(&self, mut observed: HashSet<String>) -> Result<Vec<String>> {
+        let conn = self.conn.read();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT fp.filename FROM file_fp fp
+             WHERE NOT EXISTS (SELECT 1 FROM baseline_fp b WHERE b.filename = fp.filename)
+             AND EXISTS (SELECT 1 FROM test_execution_file_fp l WHERE l.fingerprint_id = fp.id)",
+        )?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            observed.insert(row?);
+        }
+        let mut stmt = conn.prepare("SELECT filename FROM baseline_fp")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            observed.remove(&row?);
+        }
+        let mut result: Vec<_> = observed.into_iter().collect();
+        result.sort_unstable();
+        Ok(result)
+    }
+
     fn get_stats_internal(&self) -> Result<HashMap<String, i64>> {
         let conn = self.conn.read();
         let mut stats = HashMap::new();
@@ -788,6 +814,7 @@ impl PytestDiffDatabase {
                     | "baseline_collected_nodeids"
                     | "baseline_failed_nodeids"
                     | "baseline_partial_files"
+                    | "baseline_untracked_files"
                     | "baseline_shared_files",
                     Some(current),
                 ) => Self::union_json_arrays(&current, &incoming)?,

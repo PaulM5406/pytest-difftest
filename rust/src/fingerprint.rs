@@ -137,7 +137,7 @@ fn save_baseline_internal(
     }
 
     let find_start = Instant::now();
-    let python_files = find_python_files(project_root)?;
+    let python_files = scan_python_files(project_root, false)?.files;
     if verbose {
         eprintln!(
             "pytest-difftest: Scanning {} Python files... ({:.3}s)",
@@ -337,11 +337,9 @@ fn deleted_files(
         }
     }
 
-    // Only check paths missing from the scan.
-    baselines
-        .into_keys()
-        .filter(|name| matches!(root.join(name).try_exists(), Ok(false)))
-        .collect()
+    // A directory can replace a Python file. An exclusion or symlink can also
+    // hide an entire package even though every old path still exists.
+    baselines.into_keys().collect()
 }
 
 fn is_test_module(path: &Path) -> bool {
@@ -363,7 +361,10 @@ fn detect_changes_internal(
     let db = PytestDiffDatabase::open(db_path)?;
 
     // Find all Python files in the project
-    let python_files = find_python_files(project_root)?;
+    let SourceScan {
+        files: python_files,
+        directory_link,
+    } = scan_python_files(project_root, false)?;
 
     // Load ALL baselines in a single query (much faster than N queries)
     let baselines = db.get_all_baseline_fingerprints()?;
@@ -413,7 +414,7 @@ fn detect_changes_internal(
 
     // Separate modified files from changed blocks
     let mut modified = deleted_files(project_root, baselines, &python_files);
-    let mut requires_full_run = imports_added || !modified.is_empty();
+    let mut requires_full_run = directory_link || imports_added || !modified.is_empty();
     let mut changed_blocks = HashMap::new();
 
     for (file, change) in changed_entries {
@@ -491,14 +492,33 @@ fn check_file_changed_with_baseline(
 
 /// A test module outside the collection scope can still export helpers,
 /// fixtures or constants to a selected test. Fingerprint all project files.
-fn find_python_files(root: &str) -> Result<Vec<PathBuf>> {
-    scan_python_files(root, false)
+struct SourceScan {
+    files: Vec<PathBuf>,
+    directory_link: bool,
+}
+
+/// A symlink to a temporary output directory inside the checkout (for example
+/// pytest's basetemp) doesn't hide source code. Never traverse external links.
+fn link_may_hide_sources(path: &Path, root: &Path) -> bool {
+    let Ok(target) = path.canonicalize() else {
+        return true;
+    };
+    if !target.starts_with(root) {
+        return true;
+    }
+    WalkDir::new(target).into_iter().any(|entry| {
+        entry.map_or(true, |entry| {
+            entry.file_type().is_symlink()
+                || entry.path().extension().is_some_and(|ext| ext == "py")
+        })
+    })
 }
 
 /// Before conftest loading we must defer to pytest whenever it might discover
 /// files outside the normal fingerprint index, including default text doctests.
-fn scan_python_files(root: &str, preflight: bool) -> Result<Vec<PathBuf>> {
+fn scan_python_files(root: &str, preflight: bool) -> Result<SourceScan> {
     let mut files = Vec::new();
+    let mut directory_link = false;
 
     // Convert root to absolute path
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
@@ -537,10 +557,13 @@ fn scan_python_files(root: &str, preflight: bool) -> Result<Vec<PathBuf>> {
         let path = entry.path();
 
         let kind = entry.file_type();
+        // Never follow directory links out of the checkout. Their contents
+        // can change independently of the files in the fingerprint index.
+        if kind.is_symlink() && !path.is_file() {
+            directory_link |= preflight || link_may_hide_sources(path, &root_path);
+            continue;
+        }
         if preflight {
-            if kind.is_symlink() && !path.is_file() {
-                anyhow::bail!("Cannot rule out tests under a directory symlink");
-            }
             let name = entry.file_name().to_string_lossy();
             if name.starts_with("test") && name.ends_with(".txt") {
                 anyhow::bail!("A text doctest requires collection");
@@ -549,7 +572,7 @@ fn scan_python_files(root: &str, preflight: bool) -> Result<Vec<PathBuf>> {
         // WalkDir already has file types for ordinary files. Only symlinks
         // need a second stat to determine whether the target is a file.
         if path.extension().and_then(|s| s.to_str()) == Some("py")
-            && (kind.is_file() || (kind.is_symlink() && path.is_file()))
+            && (kind.is_file() || kind.is_symlink())
         {
             // Store absolute path
             let abs_path = if path.is_absolute() {
@@ -562,20 +585,23 @@ fn scan_python_files(root: &str, preflight: bool) -> Result<Vec<PathBuf>> {
         }
     }
 
-    Ok(files)
+    Ok(SourceScan {
+        files,
+        directory_link,
+    })
 }
 
 /// Compare bytes, including comments and encoding declarations. Even a change
 /// that preserves AST checksums can make a module fail at import time.
 #[pyfunction]
 pub fn sources_unchanged(root: &str, hashes: HashMap<String, String>) -> bool {
-    let Ok(files) = scan_python_files(root, true) else {
+    let Ok(scan) = scan_python_files(root, true) else {
         return false;
     };
-    if files.is_empty() || files.len() != hashes.len() {
+    if scan.directory_link || scan.files.is_empty() || scan.files.len() != hashes.len() {
         return false;
     }
-    files.par_iter().all(|path| {
+    scan.files.par_iter().all(|path| {
         let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
             return false;
         };
@@ -995,7 +1021,9 @@ mod tests {
         std::fs::write(venv_dir.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
         std::fs::write(venv_dir.join("lib").join("site.py"), "pass").unwrap();
 
-        let files = find_python_files(root.to_str().unwrap()).unwrap();
+        let files = scan_python_files(root.to_str().unwrap(), false)
+            .unwrap()
+            .files;
         let filenames: Vec<String> = files
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
