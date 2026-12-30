@@ -1243,9 +1243,7 @@ impl PytestDiffDatabase {
         let fingerprints = stmt
             .query_map([], |row| {
                 let filename: String = row.get(0)?;
-                let checksums_blob: Vec<u8> = row.get(1)?;
-                let checksums = deserialize_checksums(&checksums_blob);
-
+                let checksums = deserialize_checksums(row.get_ref(1)?.as_blob()?);
                 Ok((
                     filename.clone(),
                     Fingerprint {

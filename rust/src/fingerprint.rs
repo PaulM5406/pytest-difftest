@@ -359,32 +359,31 @@ fn detect_changes_internal(
     project_root: &str,
     _scope_paths: Vec<String>,
 ) -> Result<ChangedFiles> {
-    // Open database
-    let db = PytestDiffDatabase::open(db_path)?;
-
-    // Find all Python files in the project
+    // Load the snapshot while walking the checkout. Keep the SQLite
+    // connection on one thread and share only its result.
+    let (scan, baselines) = rayon::join(
+        || scan_python_files(project_root, false),
+        || PytestDiffDatabase::open(db_path)?.get_all_baseline_fingerprints(),
+    );
     let SourceScan {
         root,
         files: python_files,
         directory_link,
-    } = scan_python_files(project_root, false)?;
+    } = scan?;
     let project_root = root.to_str().context("Non-UTF-8 project root")?;
-
-    // Load ALL baselines in a single query (much faster than N queries)
-    let baselines = db.get_all_baseline_fingerprints()?;
+    let baselines = baselines?;
 
     // Process files in PARALLEL using rayon
     // Now that we have all baselines in memory, we don't need DB access per file
     let changed_entries: Vec<_> = python_files
         .par_iter()
         .filter_map(|path| {
-            let abs_path = path.to_string_lossy().to_string();
-            let rel_path = make_relative(&abs_path, project_root);
+            let rel_path = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
             match check_file_changed_with_baseline(&baselines, path, &rel_path) {
-                Ok(Some(change)) => Some((rel_path, change)),
+                Ok(Some(change)) => Some((rel_path.into_owned(), change)),
                 Ok(None) => None,
                 Err(_) => Some((
-                    rel_path,
+                    rel_path.into_owned(),
                     FileChange {
                         checksums: vec![],
                         full_run: true,
@@ -466,12 +465,12 @@ fn check_file_changed_with_baseline(
     };
 
     // Checkouts and file copies may preserve timestamps across content changes.
-    let content = std::fs::read_to_string(path)?;
-    if blake3::hash(content.as_bytes()).to_hex().as_str() == stored_fp.file_hash {
+    let content = std::fs::read(path)?;
+    if blake3::hash(&content).to_hex().as_str() == stored_fp.file_hash {
         return Ok(None);
     }
 
-    let current_blocks = parse_module_internal(&content)
+    let current_blocks = parse_module_internal(std::str::from_utf8(&content)?)
         .map_err(|e| anyhow::anyhow!("Parse error in {}: {}", rel_filename, e))?;
 
     let current_checksums: Vec<i32> = current_blocks.iter().map(|b| b.checksum).collect();
@@ -521,81 +520,87 @@ fn link_may_hide_sources(path: &Path, root: &Path) -> bool {
     })
 }
 
-/// Before conftest loading we must defer to pytest whenever it might discover
-/// files outside the normal fingerprint index, including default text doctests.
-fn scan_python_files(root: &str, preflight: bool) -> Result<SourceScan> {
-    let mut files = Vec::new();
-    let mut directory_link = false;
+enum SourceEntry {
+    Directory(PathBuf),
+    File(PathBuf),
+    DirectoryLink,
+}
 
-    // Convert root to absolute path
-    let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
-
-    for entry in WalkDir::new(&root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            // The checkout itself may be in a hidden worktree directory.
-            if e.depth() == 0 {
-                return true;
-            }
-            // Skip hidden directories and common non-source directories
-            let name = e.file_name().to_string_lossy();
-            if (name.starts_with('.') || name == "node_modules")
-                && (!preflight || e.file_type().is_dir())
-            {
-                return false;
-            }
-            if preflight {
-                // Include untracked Python files inside __pycache__ and visible
-                // virtual environments. An extra source forces normal collection.
-                return true;
-            }
-            if name == "__pycache__" {
-                return false;
-            }
-            // Skip Python virtual environments (identified by pyvenv.cfg marker)
-            if e.file_type().is_dir() && e.path().join("pyvenv.cfg").exists() {
-                return false;
-            }
-            true
-        })
-    {
-        let entry = entry?;
-        let path = entry.path();
-
-        let kind = entry.file_type();
-        // Never follow directory links out of the checkout. Their contents
-        // can change independently of the files in the fingerprint index.
-        if kind.is_symlink() && !path.is_file() {
-            directory_link |= preflight || link_may_hide_sources(path, &root_path);
-            continue;
-        }
-        if preflight {
-            let name = entry.file_name().to_string_lossy();
-            if name.starts_with("test") && name.ends_with(".txt") {
-                anyhow::bail!("A text doctest requires collection");
-            }
-        }
-        // WalkDir already has file types for ordinary files. Only symlinks
-        // need a second stat to determine whether the target is a file.
-        if path.extension().and_then(|s| s.to_str()) == Some("py")
-            && (kind.is_file() || kind.is_symlink())
-        {
-            // Store absolute path
-            let abs_path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-            };
-
-            files.push(abs_path);
-        }
+fn source_entry(
+    entry: std::io::Result<std::fs::DirEntry>,
+    root: &Path,
+    preflight: bool,
+) -> Result<Option<SourceEntry>> {
+    let entry = entry?;
+    let kind = entry.file_type()?;
+    let filename = entry.file_name();
+    let name = filename.to_string_lossy();
+    if (name.starts_with('.') || name == "node_modules") && (!preflight || kind.is_dir()) {
+        return Ok(None);
     }
+    // Before conftest loading, defer to pytest for default text doctests
+    // and also check for Python files inside __pycache__ and visible venvs.
+    if preflight && name.starts_with("test") && name.ends_with(".txt") {
+        anyhow::bail!("A text doctest requires collection");
+    }
+    if !preflight && name == "__pycache__" {
+        return Ok(None);
+    }
+    if kind.is_dir() {
+        let path = entry.path();
+        if !preflight && path.join("pyvenv.cfg").exists() {
+            return Ok(None);
+        }
+        return Ok(Some(SourceEntry::Directory(path)));
+    }
+    if kind.is_symlink() && !entry.path().is_file() {
+        // Never follow directory links out of the checkout.
+        return Ok((preflight || link_may_hide_sources(&entry.path(), root))
+            .then_some(SourceEntry::DirectoryLink));
+    }
+    if (kind.is_file() || kind.is_symlink())
+        && Path::new(&filename)
+            .extension()
+            .is_some_and(|ext| ext == "py")
+    {
+        return Ok(Some(SourceEntry::File(entry.path())));
+    }
+    Ok(None)
+}
+
+/// Walk subtrees independently. Close each parent directory before visiting
+/// its children and propagate any read error to the caller.
+fn scan_python_files(root: &str, preflight: bool) -> Result<SourceScan> {
+    let root = std::fs::canonicalize(root)?;
+    let directory_link = AtomicBool::new(false);
+    let start = Ok(SourceEntry::Directory(root.clone()));
+    let files = rayon::iter::walk_tree_prefix(start, |node| {
+        let Ok(SourceEntry::Directory(dir)) = node else {
+            return Vec::new();
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => return vec![Err(error.into())],
+        };
+        entries
+            .filter_map(|entry| source_entry(entry, &root, preflight).transpose())
+            .collect()
+    })
+    .filter_map(|node| match node {
+        Ok(SourceEntry::File(file)) => Some(Ok(file)),
+        Ok(SourceEntry::Directory(_)) => None,
+        Ok(SourceEntry::DirectoryLink) => {
+            directory_link.store(true, Ordering::Relaxed);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    })
+    .collect::<Result<_>>()?;
 
     Ok(SourceScan {
-        root: root_path,
+        root,
         files,
-        directory_link,
+        directory_link: directory_link.into_inner(),
     })
 }
 
@@ -1010,6 +1015,39 @@ mod tests {
         assert!(unchanged());
         std::fs::write(root.join("test_notes.txt"), ">>> 1 + 1\n3").unwrap();
         assert!(!unchanged());
+    }
+
+    #[test]
+    fn scan_checks_every_subtree_with_one_or_many_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut hashes = HashMap::new();
+        for i in 0..64 {
+            let relative = format!("pkg_{i}/nested/code.py");
+            let path = root.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let code = format!("VALUE = {i}");
+            std::fs::write(&path, &code).unwrap();
+            hashes.insert(relative, blake3::hash(code.as_bytes()).to_string());
+        }
+        let name = root.to_str().unwrap();
+        let extra = root.join("pkg_42/nested/test_notes.txt");
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                assert!(sources_unchanged(name, hashes.clone()));
+                std::fs::write(&extra, ">>> 1 + 1\n3").unwrap();
+                assert!(!sources_unchanged(name, hashes.clone()));
+                assert_eq!(
+                    scan_python_files(name, false).unwrap().files.len(),
+                    hashes.len()
+                );
+                std::fs::remove_file(&extra).unwrap();
+            });
+        }
     }
 
     #[test]

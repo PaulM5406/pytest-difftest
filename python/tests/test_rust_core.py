@@ -179,6 +179,23 @@ def test_detect_changes_returns_relative_paths(tmp_path):
     assert "src/module.py" in changes.modified
 
 
+def test_parallel_scan_detects_replacements_and_unreadable_source(tmp_path):
+    root = str(tmp_path)
+    db = str(tmp_path / "test.db")
+    for package in ("old", "new", "other"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "rules.py").write_text("def price(): return 42")
+    assert _core.save_baseline(db, root, False, []) == 3
+
+    # Keep the number of sources constant. A file in another directory
+    # cannot replace a missing dependency with the same contents.
+    (tmp_path / "old/rules.py").rename(tmp_path / "new/test_prices.py")
+    (tmp_path / "other/rules.py").write_bytes(b"\xff")
+    changes = _core.detect_changes(db, root, [])
+    assert set(changes.modified) == {"old/rules.py", "new/test_prices.py", "other/rules.py"}
+    assert changes.requires_full_run
+
+
 def test_save_baseline_stores_relative_paths(tmp_path):
     """save_baseline stores relative paths in the database."""
     db_path = tmp_path / "test.db"
