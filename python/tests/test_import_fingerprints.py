@@ -101,3 +101,23 @@ def test_cache_refreshes_resized_file_even_if_timestamp_is_restored(tmp_path):
     os.utime(module, ns=(original.st_atime_ns, original.st_mtime_ns))
     after = cache.get_or_calculate(str(module))
     assert before.checksums != after.checksums
+
+
+@pytest.mark.parametrize("workers", [(), ("-n", "2")])
+@pytest.mark.parametrize("consumer", ["settings", "conftest"])
+def test_calls_from_other_modules_before_test_execution(pytester, workers, consumer):
+    rules = pytester.makepyfile(rules="def rate(): return 17")
+    target = "from rules import rate\nRATE = rate()"
+    if consumer == "conftest":
+        pytester.makeconftest(target + "\nimport pytest\n@pytest.fixture\ndef price(): return RATE")
+        assertion = "def test_price(price): assert price == 17"
+    else:
+        pytester.makepyfile(settings=target)
+        assertion = "from settings import RATE\ndef test_price(): assert RATE == 17"
+    pytester.makepyfile(
+        test_price=assertion,
+        test_control="from rules import rate\ndef test_positive(): assert rate() > 0",
+    )
+    pytester.runpytest_subprocess("--diff-baseline", *workers).assert_outcomes(passed=2)
+    rules.write_text("def rate(): return 180")
+    pytester.runpytest_subprocess("--diff", *workers).assert_outcomes(failed=1, passed=1)

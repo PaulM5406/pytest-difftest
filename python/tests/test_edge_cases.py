@@ -36,8 +36,8 @@ def test_empty_python_file(baselined_project):
     assert result.ret in (0, 5)
 
 
-def test_database_corruption_recovery(pytester):
-    """Corrupted DB file is detected and plugin recovers."""
+def test_database_open_error_preserves_files(pytester):
+    """An open error must not delete existing data, e.g. a locked DB."""
     pytester.makepyfile("def test_noop(): pass")
 
     # Create corrupted database
@@ -47,10 +47,9 @@ def test_database_corruption_recovery(pytester):
     db_file.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE")
 
     result = pytester.runpytest_subprocess("--diff-baseline", "-v")
-    # Plugin should recover by deleting and recreating
-    result.stdout.fnmatch_lines(["*pytest-difftest*"])
-    # Should still complete (may pass or fail depending on recovery)
-    assert result.ret in (0, 1, 5)
+    result.stderr.fnmatch_lines(["*pytest-difftest: Could not open*"])
+    assert result.ret == 1
+    assert db_file.read_bytes() == b"THIS IS NOT A VALID SQLITE DATABASE"
 
 
 def test_large_test_suite_batching(pytester):

@@ -428,11 +428,11 @@ fn check_file_changed_with_baseline(
     let stored_fp = match baselines.get(rel_filename) {
         Some(fp) => fp,
         None => {
-            // No baseline for this file - it's new, treat as changed
-            // Parse to get checksums so new tests in this file can be selected
+            // A new module can shadow an import or make an optional import
+            // succeed. Existing tests have no coverage of this path yet.
             let current_fp = calculate_fingerprint_internal(path.to_string_lossy().as_ref())?;
             return Ok(Some(FileChange {
-                full_run: current_fp.checksums.is_empty(),
+                full_run: !is_test_module(path) || current_fp.checksums.is_empty(),
                 checksums: current_fp.checksums,
             }));
         }
@@ -490,6 +490,10 @@ fn find_python_files(root: &str, scope_paths: &[String]) -> Result<Vec<PathBuf>>
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // The checkout itself may be in a hidden worktree directory.
+            if e.depth() == 0 {
+                return true;
+            }
             // Skip hidden directories and common non-source directories
             let name = e.file_name().to_string_lossy();
             if name.starts_with('.') || name == "__pycache__" || name == "node_modules" {
@@ -695,27 +699,11 @@ fn should_process_file(
         return false;
     }
 
-    // Must be in the project root (use Path methods for cross-platform compatibility)
-    if !filepath.starts_with(project_root) {
+    // A worktree under e.g. /tmp/tests/project is still a normal project.
+    let Ok(relative) = filepath.strip_prefix(project_root) else {
         return false;
-    }
-
-    // Determine if this is a test file
-    // Use Path components for cross-platform compatibility (works on both / and \)
-    let filename = filepath.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let is_test_filename = filename.starts_with("test_") || filename.ends_with("_test.py");
-
-    // Check if any parent directory is named "tests" or "test"
-    let in_tests_dir = filepath.components().any(|c| {
-        if let std::path::Component::Normal(name) = c {
-            let name_str = name.to_string_lossy();
-            name_str == "tests" || name_str == "test"
-        } else {
-            false
-        }
-    });
-
-    let is_test_file = is_test_filename || in_tests_dir;
+    };
+    let is_test_file = is_test_module(relative) || is_test_support(relative);
     let is_current_test_file = filepath == test_file;
 
     // Scope paths only apply to test files, not source files
@@ -883,10 +871,8 @@ mod tests {
 
     #[test]
     fn test_find_python_files_skips_venv() {
-        // Create a temp directory with a non-hidden project root inside
-        // (tempdir names start with '.' which would be skipped by filter_entry)
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap().join("project");
+        let root = std::fs::canonicalize(dir.path()).unwrap().join(".checkout");
         std::fs::create_dir_all(&root).unwrap();
 
         // Create a normal Python file

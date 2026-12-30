@@ -121,8 +121,8 @@ def test_new_source_file_runs_dependent_tests(baselined_project):
 
     result = baselined_project.runpytest_subprocess("--diff", "-v")
     result.stdout.fnmatch_lines(["*modified*"])
-    # Both new files detected; the new test should run
-    result.assert_outcomes(passed=1)
+    # The new module can change import resolution for existing tests.
+    result.assert_outcomes(passed=3)
 
 
 def test_multiple_diff_runs_stable(baselined_project):

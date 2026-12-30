@@ -69,7 +69,7 @@ def get_scope_paths(config: pytest.Config) -> list[str]:
         file_path = arg.split("::")[0]
         path = Path(file_path)
         if not path.is_absolute():
-            path = get_rootdir(config) / path
+            path = config.invocation_params.dir / path
 
         try:
             resolved = path.resolve(strict=False)

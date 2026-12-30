@@ -275,6 +275,20 @@ impl PytestDiffDatabase {
             })
     }
 
+    /// Keep only executions valid for this shard and interpreter.
+    fn retain_test_executions(
+        &mut self,
+        valid_nodeids: Vec<String>,
+        python_version: &str,
+    ) -> PyResult<()> {
+        self.retain_test_executions_internal(&valid_nodeids, python_version)
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to retain test executions: {e:#}"
+                ))
+            })
+    }
+
     /// Get list of tests affected by changed blocks
     ///
     /// # Arguments
@@ -550,6 +564,43 @@ impl PytestDiffDatabase {
         Ok(())
     }
 
+    fn retain_test_executions_internal(
+        &mut self,
+        valid_nodeids: &[String],
+        python_version: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.write();
+        let tx = conn.transaction()?;
+        // Cascades clear stale executions and their dependency links. A shard
+        // must never overwrite another shard's newer result with a cached row.
+        let environments = tx.execute(
+            "DELETE FROM environment WHERE environment_name IS NOT 'default'
+             OR system_packages IS NOT '' OR python_version IS NOT ?1",
+            [python_version],
+        )?;
+        // One array parameter avoids SQLite's bound-variable limit on large suites.
+        let tests = tx.execute(
+            "DELETE FROM test_execution WHERE test_name NOT IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(valid_nodeids)?],
+        )?;
+        if environments > 0 || tests > 0 {
+            Self::remove_orphan_fingerprints(&tx)?;
+        }
+        tx.commit()?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    fn remove_orphan_fingerprints(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "DELETE FROM file_fp WHERE NOT EXISTS (
+                 SELECT 1 FROM test_execution_file_fp WHERE fingerprint_id = file_fp.id
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
     fn get_affected_tests_internal(
         &self,
         changed_blocks: HashMap<String, Vec<i32>>,
@@ -681,12 +732,7 @@ impl PytestDiffDatabase {
         }
         // Replacing test executions leaves unused fingerprints. Sweep once per
         // baseline, never once per test.
-        tx.execute(
-            "DELETE FROM file_fp WHERE NOT EXISTS (
-                 SELECT 1 FROM test_execution_file_fp WHERE fingerprint_id = file_fp.id
-             )",
-            [],
-        )?;
+        Self::remove_orphan_fingerprints(&tx)?;
         tx.commit()?;
         self.cache.clear();
         Ok(count)
@@ -728,7 +774,11 @@ impl PytestDiffDatabase {
         for (key, incoming, existing) in rows {
             let value = match (key.as_str(), existing) {
                 (
-                    "baseline_scope" | "baseline_collected_nodeids" | "baseline_failed_nodeids",
+                    "baseline_scope"
+                    | "baseline_collected_nodeids"
+                    | "baseline_failed_nodeids"
+                    | "baseline_partial_files"
+                    | "baseline_shared_files",
                     Some(current),
                 ) => Self::union_json_arrays(&current, &incoming)?,
                 _ => incoming,
@@ -855,8 +905,72 @@ impl PytestDiffDatabase {
         })
     }
 
+    fn check_merge_compatibility(conn: &Connection, source_has_metadata: bool) -> Result<()> {
+        let metadata = |key: &str| -> Result<(Option<String>, Option<String>)> {
+            let current = conn
+                .query_row("SELECT data FROM metadata WHERE dataid = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let incoming = if source_has_metadata {
+                conn.query_row(
+                    "SELECT data FROM source_db.metadata WHERE dataid = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Ok((current, incoming))
+        };
+
+        let (current, incoming) = metadata("baseline_format")?;
+        anyhow::ensure!(
+            current.as_deref() != Some("building") && incoming.as_deref() != Some("building"),
+            "Cannot merge a baseline that is still building"
+        );
+        let empty: bool = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM metadata) AND NOT EXISTS(SELECT 1 FROM baseline_fp)
+             AND NOT EXISTS(SELECT 1 FROM test_execution)",
+            [],
+            |r| r.get(0),
+        )?;
+        if empty {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            current == incoming,
+            "Incompatible baseline formats: {current:?} and {incoming:?}"
+        );
+        let (python, incoming_python) = metadata("baseline_python")?;
+        anyhow::ensure!(python == incoming_python, "Incompatible Python versions");
+        let (watch, incoming_watch) = metadata("watch_digest")?;
+        anyhow::ensure!(watch == incoming_watch, "Incompatible watch_digest values");
+
+        // Legacy snapshots without a revision supported replacing a single file.
+        // For sharded snapshots a replacement would silently invalidate dependencies.
+        let (commit, incoming_commit) = metadata("baseline_commit")?;
+        if current.is_some()
+            || (commit == incoming_commit && commit.as_deref().is_some_and(|s| !s.is_empty()))
+        {
+            let conflict: Option<String> = conn.query_row(
+                "SELECT src.filename FROM source_db.baseline_fp src
+                 JOIN baseline_fp dst USING (filename)
+                 WHERE src.fsha != dst.fsha OR src.method_checksums != dst.method_checksums LIMIT 1",
+                [], |r| r.get(0),
+            ).optional()?;
+            if let Some(filename) = conflict {
+                anyhow::bail!("Conflicting baseline fingerprints for {filename}");
+            }
+        }
+        Ok(())
+    }
+
     fn merge_baseline_from_internal(&mut self, source_db_path: &str) -> Result<ImportResult> {
         self.with_source_db(source_db_path, |conn| {
+            let source_has_metadata = Self::source_table_exists(conn, "metadata")?;
+            Self::check_merge_compatibility(conn, source_has_metadata)?;
             let baseline_count = conn
                 .execute(
                     "INSERT OR REPLACE INTO baseline_fp (filename, method_checksums, mtime, fsha, created_at)
@@ -866,7 +980,7 @@ impl PytestDiffDatabase {
                 )
                 .context("Failed to merge baselines from source")?;
 
-            if Self::source_table_exists(conn, "metadata")? {
+            if source_has_metadata {
                 Self::merge_metadata(conn)?;
             }
 

@@ -11,9 +11,13 @@ import json
 import logging
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import pytest
+
+from pytest_difftest._collection import CollectionTracker
 from pytest_difftest._config import (
     check_scope_mismatch,
     get_config_value,
@@ -23,15 +27,18 @@ from pytest_difftest._config import (
     relative_scope_paths,
 )
 from pytest_difftest._git import get_git_commit_sha
-from pytest_difftest._storage_ops import download_and_import_baseline, upload_baseline
+from pytest_difftest._storage_ops import (
+    check_expected_commit,
+    download_and_import_baseline,
+    parse_remote_url,
+    upload_baseline,
+)
 from pytest_difftest._watch import watch_digest
-from pytest_difftest._xdist import is_xdist_controller, is_xdist_worker
+from pytest_difftest._xdist import is_xdist_worker
 
-import _pytest.outcomes
-
-if TYPE_CHECKING:
-    import pytest
-    from _pytest.terminal import TerminalReporter
+# Rebuild snapshots created with older fingerprint and completeness rules.
+BASELINE_FORMAT = "2"
+_COLLECTION = pytest.StashKey[CollectionTracker]()
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -73,7 +80,6 @@ class PytestDiffPlugin:
 
         # xdist role detection (must be done early, before enabling checks)
         self.is_worker = is_xdist_worker(config)
-        self.is_controller = is_xdist_controller(config)
 
         if not self.enabled:
             return
@@ -89,23 +95,13 @@ class PytestDiffPlugin:
         )
         self.remote_key: str = config.getini("diff_remote_key") or "baseline.db"
 
-        # --diff-remote only accepts single file URLs, not prefixes
+        self.expected_commit = config.getoption("--diff-expected-commit")
         if self.remote_url and self.remote_url.endswith("/"):
-            raise ValueError(
-                f"--diff-remote requires a single file URL, not a prefix: {self.remote_url}\n"
-                "  Use 'pytest-difftest merge --from-remote' to merge multiple baselines from a prefix."
-            )
-
-        # If remote URL points to a specific .db file, extract it as the remote key
-        # e.g. s3://bucket/path/baseline.db -> url=s3://bucket/path/, key=baseline.db
-        if (
-            self.remote_url
-            and self.remote_url.rsplit("/", 1)[-1].endswith(".db")
-            and self.remote_key == "baseline.db"  # Only override default key
-        ):
-            url_parts = self.remote_url.rsplit("/", 1)
-            self.remote_url = url_parts[0] + "/"
-            self.remote_key = url_parts[1]
+            raise pytest.UsageError("--diff-remote requires a single file URL")
+        if self.remote_url and self.remote_key == "baseline.db":
+            self.remote_url, self.remote_key = parse_remote_url(self.remote_url)
+        if self.upload and not (self.baseline and self.remote_url):
+            raise pytest.UsageError("--diff-upload requires --diff-baseline and a remote URL")
         self.storage: Any = None
 
         # Initialize components - store database in pytest cache folder
@@ -119,9 +115,15 @@ class PytestDiffPlugin:
         )
         self.deselected_items: list[Any] = []
         self._early_diff_data: dict[str, set[str]] | None = None
-        self.current_test: str | None = None
-        self.test_start_time: float | None = None
-        self.test_files_executed: list[str] = []
+        self._collected: set[str] = set()
+        self._saved: set[str] = set()
+        self._failed: set[str] = set()
+        self._worker_error = False
+        self._shared_files: set[str] = set()
+        self._tracking_fixture = False
+        self._test_file = ""
+        self._started = 0.0
+        self._watch_digest = ""
 
         # Get Python version for environment tracking
         self.python_version: str = (
@@ -140,7 +142,7 @@ class PytestDiffPlugin:
 
         # Get pytest invocation scope
         self.scope_paths: list[str] = get_scope_paths(config)
-        if self.verbose or config.option.verbose >= 2:
+        if self.verbose or getattr(config.option, "verbose", 0) >= 2:
             logger.debug("Scope paths: %s", self.scope_paths)
 
     def _is_test_file(self, rel_path: str) -> bool:
@@ -156,69 +158,71 @@ class PytestDiffPlugin:
         return any(fnmatch(filename, pat) for pat in self._python_files)
 
     def _run_early_diff_analysis(self, config: pytest.Config) -> None:
-        """Run detect_changes + get_affected_tests + get_recorded_tests early.
-
-        Stores results in self._early_diff_data so that pytest_ignore_collect
-        can skip known, unaffected test files before collection.
-        """
-        if self.baseline or self.db is None:
+        """Select once on the controller, including for incremental baselines."""
+        if self.db is None or self.force or config.option.collectonly and self.baseline:
             return
 
         try:
-            start = time.time()
+            if (
+                check_scope_mismatch(self.db, config, self.scope_paths, self.baseline)
+                and self.baseline
+            ):
+                return
+            if (
+                self.db.get_metadata("baseline_format") != BASELINE_FORMAT
+                or self.db.get_metadata("baseline_python") != self.python_version
+            ):
+                logger.info("pytest-difftest: No compatible, complete baseline. Running all tests.")
+                self.force = True
+                return
+            if self.db.get_metadata("watch_digest") != self._watch_digest:
+                logger.info("pytest-difftest: Watched inputs changed. Running all tests.")
+                return
+
+            start = time.monotonic()
             changed = _core.detect_changes(
                 str(self.db_path), str(get_rootdir(config)), self.scope_paths
             )
-            if changed.requires_full_run:
+            shared_files = set(json.loads(self.db.get_metadata("baseline_shared_files") or "[]"))
+            if changed.requires_full_run or shared_files.intersection(changed.modified):
                 logger.info(
                     "pytest-difftest: Cannot narrow selection for modified files. Running all tests."
                 )
                 return
 
-            recorded_tests = set(self.db.get_recorded_tests())
-            known_test_files: set[str] = {nid.partition("::")[0] for nid in recorded_tests}
-
-            # Exclude files with unrecorded (failed) tests from skip candidates.
-            # These files need to be collected so unrecorded tests can be re-run.
-            raw = self.db.get_metadata("baseline_collected_nodeids")
-            if raw:
-                try:
-                    all_collected = set(json.loads(raw))
-                    unrecorded = all_collected - recorded_tests
-                    files_with_unrecorded = {nid.partition("::")[0] for nid in unrecorded}
-                    known_test_files -= files_with_unrecorded
-                except (json.JSONDecodeError, TypeError):
-                    pass
-
-            affected_tests = (
+            recorded = set(self.db.get_recorded_tests())
+            failed = set(json.loads(self.db.get_metadata("baseline_failed_nodeids") or "[]"))
+            collected = set(json.loads(self.db.get_metadata("baseline_collected_nodeids") or "[]"))
+            valid = (recorded & collected) - failed
+            affected = (
                 set(self.db.get_affected_tests(changed.changed_blocks))
-                if changed.has_changes()
+                if changed.changed_blocks
                 else set()
             )
             modified = set(changed.modified)
+            mode = "Incremental baseline" if self.baseline else "Selection"
             if modified:
-                logger.info("\n✓ pytest-difftest: Detected %s modified files", len(modified))
+                logger.info("pytest-difftest: %s — %s modified files", mode, len(modified))
             else:
-                logger.info("\n✓ pytest-difftest: No changes detected")
+                logger.info("pytest-difftest: %s — No changes detected", mode)
 
-            # Explicit paths bypass pytest_ignore_collect. Filter their tests by
-            # node ID so a partial baseline never hides an unrecorded test.
-            root = get_rootdir(config)
-            for arg in config.args:
-                path = Path(arg.partition("::")[0]).resolve()
-                if path.is_relative_to(root):
-                    known_test_files.discard(path.relative_to(root).as_posix())
+            # A partial collection (e.g. file.py::test_a) cannot prove a whole
+            # file is unaffected. Only skip the exact test IDs in such files.
+            ignored_files: set[str] = set()
+            if not self.baseline:
+                ignored_files = {nid.partition("::")[0] for nid in valid}
+                ignored_files.difference_update(modified)
+                ignored_files.difference_update(
+                    nid.partition("::")[0] for nid in (collected - valid) | affected
+                )
+                ignored_files.difference_update(
+                    json.loads(self.db.get_metadata("baseline_partial_files") or "[]")
+                )
+                ignored_files.difference_update(self._explicit_paths(config))
 
-            # Send one path per unaffected file, and individual node IDs only
-            # for files where some tests still need to run.
-            ignored_files = (
-                known_test_files - modified - {nid.partition("::")[0] for nid in affected_tests}
-            )
             whole_files = ignored_files | modified
             deselected_tests = {
-                nid
-                for nid in recorded_tests - affected_tests
-                if nid.partition("::")[0] not in whole_files
+                nid for nid in valid - affected if nid.partition("::")[0] not in whole_files
             }
             self._early_diff_data = {
                 "ignored_files": ignored_files,
@@ -226,13 +230,27 @@ class PytestDiffPlugin:
             }
             logger.debug(
                 "Early diff analysis in %.3fs: %s files skipped, %s tests deselected",
-                time.time() - start,
+                time.monotonic() - start,
                 len(ignored_files),
                 len(deselected_tests),
             )
         except Exception as e:
-            logger.warning("⚠ pytest-difftest: Early diff analysis failed: %s", e)
+            logger.warning("pytest-difftest: Selection failed, running all tests: %s", e)
             self._early_diff_data = None
+            self.force = True
+
+    @staticmethod
+    def _explicit_paths(config: pytest.Config, *, partial_only: bool = False) -> set[str]:
+        root = get_rootdir(config)
+        paths = set()
+        for arg in config.args:
+            path, separator, _ = arg.partition("::")
+            if partial_only and not separator:
+                continue
+            resolved = (config.invocation_params.dir / path).resolve()
+            if resolved.is_relative_to(root):
+                paths.add(resolved.relative_to(root).as_posix())
+        return paths
 
     @staticmethod
     def _format_size(size_bytes: int) -> str:
@@ -252,148 +270,72 @@ class PytestDiffPlugin:
         batch_len = len(self.test_execution_batch)
         logger.debug("pytest-difftest: Saving %s test executions to DB...", batch_len)
         flush_start = time.time()
-        for nodeid, fingerprints, duration, failed in self.test_execution_batch:
-            self.db.save_test_execution(nodeid, fingerprints, duration, failed, self.python_version)
+        self.db.save_test_executions(self.test_execution_batch, self.python_version)
+        self._saved.update(entry[0] for entry in self.test_execution_batch)
         elapsed = time.time() - flush_start
         logger.debug("pytest-difftest: Saved %s test executions to DB in %.3fs", batch_len, elapsed)
         self.test_execution_batch = []
 
     def pytest_configure(self, config: pytest.Config) -> None:
         """Initialize database and coverage collector"""
-        if config.option.verbose >= 2:
+        if getattr(config.option, "verbose", 0) >= 2:
             logger.debug("PytestDiffPlugin.pytest_configure called, enabled=%s", self.enabled)
 
         if not self.enabled:
             return
 
+        workerinput = get_workerinput(config)
         if self.is_worker:
-            self._configure_as_worker(config)
-        else:
-            self._configure_as_controller_or_standalone(config)
-
-    def _configure_as_worker(self, config: pytest.Config) -> None:
-        """Configure as an xdist worker process.
-
-        Workers receive the DB path from the controller via workerinput.
-        They open the existing DB (schema already created) and skip remote download.
-        """
-        start = time.time()
-        logger.debug("Configuring as xdist worker")
-
-        # Get DB path from workerinput (set by controller in pytest_configure_node)
-        db_path_str = get_workerinput(config).get("pytest_difftest_db_path")
-        if db_path_str:
-            self.db_path = Path(db_path_str)
-            logger.debug("Worker using DB path from controller: %s", self.db_path)
-
-        # Open existing DB (schema already created by controller)
-        try:
-            db_start = time.time()
-            self.db = _core.PytestDiffDatabase(str(self.db_path))
-            logger.debug("Worker opened database in %.3fs", time.time() - db_start)
-        except Exception as e:
-            logger.warning("⚠ pytest-difftest worker: Could not open database: %s", e)
-            self.enabled = False
-            return
-
-        # Initialize fingerprint cache
-        cache_start = time.time()
-        self.fp_cache = _core.FingerprintCache(self.cache_max_size)
-        logger.debug(
-            "Worker fingerprint cache initialized (max_size=%s) in %.3fs",
-            self.cache_max_size,
-            time.time() - cache_start,
-        )
-
-        # Initialize coverage only in baseline mode (--diff mode never processes it)
-        if self.baseline:
-            self._init_coverage(config)
-
-        self._watch_changed = get_workerinput(config).get("pytest_difftest_watch_changed", False)
-        self._early_diff_data = get_workerinput(config).get("pytest_difftest_selection")
-
-        # Skip remote download - controller already did it
-        logger.debug("Worker pytest_configure completed in %.3fs", time.time() - start)
-
-    def _configure_as_controller_or_standalone(self, config: pytest.Config) -> None:
-        """Configure as the xdist controller or standalone (non-xdist) process.
-
-        Controllers/standalone create the DB, download remote baseline, etc.
-        """
-        start = time.time()
-        role = "controller" if self.is_controller else "standalone"
-        logger.debug("Starting pytest_configure as %s", role)
-
-        # Initialize Rust components
-        try:
-            db_start = time.time()
-            self.db = _core.PytestDiffDatabase(str(self.db_path))
-            logger.debug("Database opened in %.3fs", time.time() - db_start)
-            if not (self.remote_url and not self.baseline):
-                logger.debug("pytest-difftest: Using database at %s", self.db_path)
-        except Exception as e:
-            logger.warning("⚠ pytest-difftest: Could not open database: %s", e)
-            # Try to delete corrupted database and create fresh
-            try:
-                if self.db_path.exists():
-                    self.db_path.unlink()
-                    logger.info(
-                        "  Deleted corrupted database, creating new one at %s", self.db_path
-                    )
-                else:
-                    logger.info("  Creating new database at %s", self.db_path)
-                db_start = time.time()
-                self.db = _core.PytestDiffDatabase(str(self.db_path))
-                logger.debug("Database created in %.3fs", time.time() - db_start)
-            except Exception as e2:
-                logger.warning("⚠ pytest-difftest: Failed to create database: %s", e2)
-                self.enabled = False
+            self._early_diff_data = workerinput.get("pytest_difftest_selection")
+            if not self.baseline:
                 return
+            self.db_path = Path(workerinput.get("pytest_difftest_db_path", self.db_path))
 
-        # Initialize fingerprint cache with configurable size
-        cache_start = time.time()
-        self.fp_cache = _core.FingerprintCache(self.cache_max_size)
-        logger.debug(
-            "Fingerprint cache initialized (max_size=%s) in %.3fs",
-            self.cache_max_size,
-            time.time() - cache_start,
-        )
+        try:
+            self.db = _core.PytestDiffDatabase(str(self.db_path))
+        except Exception as exc:
+            # A locked database can still be valid. Never unlink it on open errors.
+            pytest.exit(f"pytest-difftest: Could not open {self.db_path}: {exc}", returncode=1)
 
-        # Initialize coverage only in baseline mode (--diff mode never processes it)
-        if self.baseline:
+        if not self.is_worker:
+            if not self.baseline:
+                try:
+                    if self.remote_url:
+                        self.storage = download_and_import_baseline(
+                            self.storage,
+                            self.remote_url,
+                            self.remote_key,
+                            self.db,
+                            self.db_path,
+                            str(get_rootdir(config)),
+                            logger,
+                            expected_commit=self.expected_commit,
+                        )
+                    check_expected_commit(
+                        self.db.get_metadata("baseline_commit"), self.expected_commit
+                    )
+                except Exception as exc:
+                    pytest.exit(f"pytest-difftest: Cannot use baseline: {exc}", returncode=1)
+
+            self._watch_digest = watch_digest(get_rootdir(config), config.getini("diff_watch"))
+            self._run_early_diff_analysis(config)
+            if self.baseline and not config.option.collectonly:
+                # A crash during batched writes must invalidate the entire snapshot.
+                self.db.set_metadata("baseline_format", "building")
+                self.db.set_metadata("remote_baseline_etag", "")
+                # Fingerprint the inputs before testing them. A second hash pass
+                # at the end prevents publishing edits made during the run.
+                root = str(get_rootdir(config))
+                self._baseline_commit = get_git_commit_sha(root)
+                started = time.monotonic()
+                self._baseline_count = _core.save_baseline(
+                    str(self.db_path), root, self.verbose, self.scope_paths, self.force
+                )
+                self._snapshot_duration = time.monotonic() - started
+
+        if self.baseline and not config.option.collectonly:
+            self.fp_cache = _core.FingerprintCache(self.cache_max_size)
             self._init_coverage(config)
-
-        # Remote baseline: download and import if --diff mode + remote configured
-        if self.remote_url and not self.baseline:
-            try:
-                self.storage = download_and_import_baseline(
-                    self.storage,
-                    self.remote_url,
-                    self.remote_key,
-                    self.db,
-                    self.db_path,
-                    str(get_rootdir(self.config)),
-                    logger,
-                )
-            except Exception as e:
-                import pytest
-
-                pytest.exit(
-                    f"pytest-difftest: Failed to download remote baseline — aborting.\n  {e}",
-                    returncode=1,
-                )
-
-        # Compute once, before tests can change generated files.
-        self._watch_digest = watch_digest(get_rootdir(config), config.getini("diff_watch"))
-        self._watch_changed = (self.db.get_metadata("watch_digest") or "") != self._watch_digest
-        if self._watch_changed:
-            logger.info("pytest-difftest: Watched inputs changed. Running all tests.")
-            return
-
-        # Run early diff analysis so pytest_ignore_collect can skip unchanged files
-        self._run_early_diff_analysis(config)
-
-        logger.debug("pytest_configure completed in %.3fs", time.time() - start)
 
     def _init_coverage(self, config: pytest.Config) -> None:
         """Initialize coverage collector."""
@@ -450,110 +392,14 @@ class PytestDiffPlugin:
 
         return None
 
+    @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, config: pytest.Config, items: list[Any]) -> None:
-        """Select tests based on code changes"""
-        if not self.enabled:
-            return
-
-        # In baseline mode, store all collected nodeids so --diff can detect
-        # files with unrecorded (failed) tests that should not be skipped
-        if self.baseline and self.db is not None:
-            all_nodeids = {item.nodeid for item in items}
-            # Merge with previously stored nodeids (incremental baseline)
-            raw = self.db.get_metadata("baseline_collected_nodeids")
-            if raw:
-                try:
-                    all_nodeids |= set(json.loads(raw))
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            self.db.set_metadata("baseline_collected_nodeids", json.dumps(sorted(all_nodeids)))
-
-        if self._watch_changed:
-            return
-
-        if self.baseline and not self.force:
-            # Scope mismatch in baseline mode: run all tests to rebuild properly
-            if check_scope_mismatch(self.db, config, self.scope_paths, is_baseline=True):
-                return
-
-            # Incremental baseline: if DB already has test data, only run affected tests
-            assert self.db is not None
-            stats = self.db.get_stats()
-            if stats.get("test_count", 0) > 0:
-                try:
-                    changed = _core.detect_changes(
-                        str(self.db_path), str(get_rootdir(config)), self.scope_paths
-                    )
-
-                    if changed.requires_full_run:
-                        logger.info(
-                            "pytest-difftest: Cannot narrow incremental baseline. Running all tests."
-                        )
-                        return
-
-                    # Find unrecorded tests (e.g. previously failed)
-                    recorded_tests = set(self.db.get_recorded_tests())
-                    unrecorded_tests = {
-                        item.nodeid for item in items if item.nodeid not in recorded_tests
-                    }
-
-                    if changed.has_changes():
-                        logger.info(
-                            "\n✓ pytest-difftest: Incremental baseline — %s modified files",
-                            len(changed.modified),
-                        )
-                        affected_tests = set(self.db.get_affected_tests(changed.changed_blocks))
-                        affected_tests |= unrecorded_tests
-                        if affected_tests:
-                            selected = [item for item in items if item.nodeid in affected_tests]
-                            self.deselected_items = [item for item in items if item not in selected]
-                            items[:] = selected
-                            logger.info("  Running %s affected tests", len(selected))
-                            logger.info(
-                                "  Skipping %s unaffected tests", len(self.deselected_items)
-                            )
-                            if self.deselected_items:
-                                config.hook.pytest_deselected(items=self.deselected_items)
-                        else:
-                            # Changes detected but no tests affected — skip all
-                            logger.info(
-                                "\n✓ pytest-difftest: Incremental baseline — no tests affected"
-                            )
-                            self.deselected_items = items[:]
-                            items[:] = []
-                            config.hook.pytest_deselected(items=self.deselected_items)
-                    elif unrecorded_tests:
-                        logger.info(
-                            "\n✓ pytest-difftest: Incremental baseline — %s unrecorded tests",
-                            len(unrecorded_tests),
-                        )
-                        selected = [item for item in items if item.nodeid in unrecorded_tests]
-                        self.deselected_items = [item for item in items if item not in selected]
-                        items[:] = selected
-                        if self.deselected_items:
-                            config.hook.pytest_deselected(items=self.deselected_items)
-                    else:
-                        # No changes — skip all tests
-                        logger.info("\n✓ pytest-difftest: No changes detected — skipping all tests")
-                        self.deselected_items = items[:]
-                        items[:] = []
-                        config.hook.pytest_deselected(items=self.deselected_items)
-                except Exception as e:
-                    # On error, fall through to run all tests
-                    logger.warning("\n⚠ pytest-difftest: Error during incremental detection: %s", e)
-                    logger.info("  Running all tests")
-                return
-            # else: empty DB, fall through to run all tests
-
-        if self.baseline:
-            # First baseline or --diff-force: run all tests
-            return
-
-        # Warn if diff scope differs from baseline scope
-        check_scope_mismatch(self.db, config, self.scope_paths, is_baseline=False)
-
+        """Remember the unfiltered collection before applying -k, -m or --diff."""
+        if self.baseline and (
+            not self.is_worker or get_workerinput(config).get("workerid") == "gw0"
+        ):
+            self._collected = {item.nodeid for item in items}
         if self._early_diff_data is None:
-            # Analysis failed or requires the full suite. Never narrow the selection.
             return
 
         deselected_tests = self._early_diff_data["deselected_tests"]
@@ -571,274 +417,192 @@ class PytestDiffPlugin:
         if self.deselected_items:
             config.hook.pytest_deselected(items=self.deselected_items)
 
-    def pytest_runtest_protocol(self, item: Any, nextitem: Any) -> None:
-        """Start coverage collection for a test"""
-        if not self.enabled:
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self._finish_tracking()
+
+    def _finish_tracking(self) -> None:
+        if _COLLECTION in self.config.stash:
+            self._shared_files.update(self.config.stash[_COLLECTION].stop())
+            del self.config.stash[_COLLECTION]
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_fixture_setup(self, fixturedef: pytest.FixtureDef) -> Iterator[None]:
+        """A shared fixture only executes in the first test that requests it."""
+        if self.cov is None or fixturedef.scope == "function" or self._tracking_fixture:
+            yield
             return
+        tracker = CollectionTracker(self.config.rootpath)
+        self._tracking_fixture = tracker.start()
+        try:
+            yield
+        finally:
+            self._tracking_fixture = False
+            self._shared_files.update(tracker.stop())
 
-        self.current_test = item.nodeid
-        self.test_start_time = time.time()
-        self.test_files_executed = []
-
-        # Start coverage collection (only in baseline mode; --diff mode has self.cov=None)
-        if self.cov:
-            if self.config.option.verbose >= 2:
-                logger.debug("Starting coverage for %s", item.nodeid)
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> None:
+        """Measure setup, the test body and teardown as one execution."""
+        if self.cov is not None:
+            self._test_file = str(item.path)
+            self._started = time.monotonic()
             self.cov.start()
 
-    def pytest_runtest_makereport(self, item: Any, call: Any) -> None:
-        """Capture test result and save to database"""
-        if not self.enabled:
-            return
-
-        # In --diff mode, don't save test executions — preserve baseline fingerprints
-        # so that changed tests keep being selected until a new baseline is set
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        """Use final pytest outcomes, including setup errors, xfails and strict xpasses."""
         if not self.baseline:
             return
-
-        # Handle skips during setup (e.g., @pytest.mark.skip, skipIf)
-        # Coverage was started in pytest_runtest_protocol but test body never ran
-        if (
-            call.when == "setup"
-            and call.excinfo is not None
-            and call.excinfo.errisinstance(_pytest.outcomes.Skipped)
-        ):
-            if self.cov:
-                self.cov.stop()
-                self.cov.erase()
-            # Record a test-file-only fingerprint so the test is marked as "recorded"
-            # and won't be re-run on incremental baseline
-            test_file = Path(item.fspath).resolve()
-            if test_file.exists() and test_file.suffix == ".py":
-                try:
-                    fp = _core.calculate_fingerprint(str(test_file), str(get_rootdir(self.config)))
-                    self.test_execution_batch.append((item.nodeid, [fp], 0.0, False))
-                    if len(self.test_execution_batch) >= self.batch_size:
-                        self._flush_test_batch()
-                except Exception:
-                    pass
+        if report.failed:
+            self._failed.add(report.nodeid)
+        # An xdist controller receives reports but doesn't run the tests.
+        if report.when != "teardown" or not self._test_file:
             return
-
-        # Only save after test execution (not setup/teardown)
-        if call.when != "call":
-            return
-
-        report_start = time.time()
-        # Calculate duration safely - if test_start_time is None, duration is 0
-        duration = time.time() - self.test_start_time if self.test_start_time else 0.0
-        failed = call.excinfo is not None
-
+        self.cov.stop()
         try:
-            # Stop coverage and get executed files
-            fingerprints: list[Any] = []
+            if report.nodeid not in self._failed:
+                self._record_test(report.nodeid)
+        finally:
+            self.cov.erase()
+            self._test_file = ""
 
-            if self.cov:
-                cov_stop_start = time.time()
-                self.cov.stop()
-                data = self.cov.get_data()
-                logger.debug("Coverage stop took %.3fs", time.time() - cov_stop_start)
+    def _record_test(self, nodeid: str) -> None:
+        duration = time.monotonic() - self._started
+        root = str(get_rootdir(self.config))
+        data = self.cov.get_data()
+        # Coverage already returns canonical absolute paths. Rust filters the
+        # project and test scope, so avoid resolving each file again per test.
+        coverage_map = {
+            filename: lines
+            for filename in data.measured_files()
+            if filename.endswith(".py") and (lines := data.lines(filename))
+        }
+        fingerprints = _core.process_coverage_data(
+            coverage_map,
+            root,
+            self._test_file,
+            self.verbose,
+            self.scope_paths,
+            self.fp_cache,
+        )
+        if not fingerprints and self._test_file.endswith(".py"):
+            # A skip in setup may not execute any lines from the test module.
+            fingerprints = [_core.calculate_fingerprint(self._test_file, root)]
+        if fingerprints:
+            self.test_execution_batch.append((nodeid, fingerprints, duration, False))
+            if len(self.test_execution_batch) >= self.batch_size:
+                self._flush_test_batch()
 
-                # Debug: log how many files coverage found
-                measured = list(data.measured_files())
-                logger.debug("Coverage measured %s files", len(measured))
-                if self.config.option.verbose >= 2:
-                    for f in measured[:5]:
-                        logger.debug("  - %s", f)
-
-                # Get test file path for filtering
-                test_file = Path(item.fspath).resolve()
-                test_file_str = str(test_file)
-
-                # Extract coverage data as dict: filename -> list of executed lines
-                extract_start = time.time()
-                coverage_map: dict[str, list[int]] = {}
-                for filename in measured:
-                    filepath = Path(filename)
-                    if filepath.suffix == ".py" and str(filepath).startswith(
-                        str(get_rootdir(self.config))
-                    ):
-                        abs_path = str(filepath.resolve())
-                        lines = data.lines(filename)
-                        if lines is None:
-                            continue
-                        executed_lines = list(lines)
-                        coverage_map[abs_path] = executed_lines
-                logger.debug(
-                    "Extracted coverage for %s files in %.3fs",
-                    len(coverage_map),
-                    time.time() - extract_start,
-                )
-
-                try:
-                    process_start = time.time()
-                    fingerprints = _core.process_coverage_data(
-                        coverage_map,
-                        str(get_rootdir(self.config)),
-                        test_file_str,
-                        self.config.option.verbose >= 2 or self.verbose,
-                        self.scope_paths,
-                        self.fp_cache,
-                    )
-                    logger.debug(
-                        "Rust processing took %.3fs, got %s fingerprints",
-                        time.time() - process_start,
-                        len(fingerprints),
-                    )
-                except Exception as e:
-                    if self.config.option.verbose:
-                        logger.warning("⚠ pytest-difftest: Error processing coverage: %s", e)
-                        import traceback
-
-                        traceback.print_exc()
-
-                erase_start = time.time()
-                self.cov.erase()
-                logger.debug("Coverage erase took %.3fs", time.time() - erase_start)
-
-            # Skip genuinely failed tests so they remain "unknown" and get re-selected
-            # on the next --diff run until they pass.
-            # But record skipped and xfail tests so they get deselected properly.
-            if failed:
-                import pytest as _pytest_mod
-
-                is_skip = call.excinfo.errisinstance(_pytest.outcomes.Skipped)
-                is_xfail = item.get_closest_marker(
-                    "xfail"
-                ) is not None or call.excinfo.errisinstance(_pytest_mod.xfail.Exception)
-                if not is_skip and not is_xfail:
-                    logger.debug(
-                        "Skipping failed test %s (will be re-selected next run)", item.nodeid
-                    )
-                    return
-
-            # Add to batch instead of saving immediately
-            if fingerprints:
-                self.test_execution_batch.append((item.nodeid, fingerprints, duration, False))
-                logger.debug("Added to batch (size: %s)", len(self.test_execution_batch))
-
-                # Flush batch if it reaches batch_size
-                if len(self.test_execution_batch) >= self.batch_size:
-                    self._flush_test_batch()
-
-            logger.debug("Total report handling took %.3fs", time.time() - report_start)
-        except Exception as e:
-            # Don't fail the test run if we can't save to database
-            if self.config.option.verbose:
-                logger.warning("⚠ pytest-difftest: Could not save test execution: %s", e)
-
-    def pytest_terminal_summary(self, terminalreporter: TerminalReporter) -> None:
-        """Show summary of deselected tests"""
-        if not self.enabled:
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object) -> None:
+        if not self.baseline:
             return
-
-        # Flush any remaining batched test executions
-        self._flush_test_batch()
-
-        # Workers: close DB and return (don't save baseline or show summary)
-        if self.is_worker:
-            if self.db:
-                try:
-                    self.db.close()
-                except Exception:
-                    pass
+        output = getattr(node, "workeroutput", {})
+        if error or "difftest_saved" not in output:
+            self._worker_error = True
             return
+        self._saved.update(output["difftest_saved"])
+        self._collected.update(output["difftest_collected"])
+        self._shared_files.update(output["difftest_shared_files"])
 
-        # Show cache statistics
-        if self.fp_cache and self.verbose:
-            hits, misses, hit_rate = self.fp_cache.stats()
-            cache_size = self.fp_cache.size()
-            logger.debug(
-                "Fingerprint cache stats: %s hits, %s misses, %.1f%% hit rate, %s cached files",
-                hits,
-                misses,
-                hit_rate * 100,
-                cache_size,
+    def _save_baseline(self, scheduled: int) -> None:
+        assert self.db is not None
+        start = time.monotonic()
+        root = str(get_rootdir(self.config))
+        changed = _core.detect_changes(str(self.db_path), root, self.scope_paths)
+        if (
+            changed.has_changes()
+            or get_git_commit_sha(root) != self._baseline_commit
+            or watch_digest(Path(root), self.config.getini("diff_watch")) != self._watch_digest
+        ):
+            raise ValueError("Inputs changed during baseline generation. Rebuild the baseline.")
+        # A previous record can outlive a failure, -x, -k, or a narrower
+        # invocation. Only reuse records proven valid for this snapshot.
+        reused = self._early_diff_data["deselected_tests"] if self._early_diff_data else set()
+        valid = ((self._saved | reused) & self._collected) - self._failed
+        # A filtered shard can share a file with other shards. Keep the full
+        # collection, but never let stale records override another shard's data.
+        self.db.retain_test_executions(list(valid), self.python_version)
+        if reused & valid:
+            self._shared_files.update(
+                json.loads(self.db.get_metadata("baseline_shared_files") or "[]")
             )
+        metadata = {
+            "baseline_collected_nodeids": sorted(self._collected),
+            "baseline_shared_files": sorted(self._shared_files),
+            "baseline_failed_nodeids": sorted(self._failed),
+            "baseline_partial_files": sorted(self._explicit_paths(self.config, partial_only=True)),
+            "baseline_scope": relative_scope_paths(self.scope_paths, root),
+        }
+        for key, value in metadata.items():
+            self.db.set_metadata(key, json.dumps(value))
+        self.db.set_metadata("watch_digest", self._watch_digest)
+        self.db.set_metadata("baseline_commit", self._baseline_commit or "")
+        self.db.set_metadata("baseline_python", self.python_version)
+        self.db.set_metadata("baseline_format", BASELINE_FORMAT)
+        logger.info(
+            "pytest-difftest: Baseline saved for %s files in %.1fs (%s)",
+            self._baseline_count,
+            self._snapshot_duration + time.monotonic() - start,
+            self._format_size(self.db_path.stat().st_size),
+        )
+        if self.upload and (not valid or self._failed or len(self._saved) < scheduled):
+            raise ValueError("Cannot upload incomplete baseline")
 
-        # If baseline mode, save baseline fingerprints (controller/standalone only)
-        if self.baseline:
-            try:
-                logger.debug("Starting baseline save")
-                upload_msg = (
-                    f" (will upload to {self.remote_url})"
-                    if self.upload and self.remote_url
-                    else ""
-                )
-                logger.debug("pytest-difftest: Saving baseline fingerprints...%s", upload_msg)
-                start = time.time()
-                count = _core.save_baseline(
-                    str(self.db_path),
-                    str(get_rootdir(self.config)),
-                    self.verbose,
-                    self.scope_paths,
-                    self.force,
-                )
-                elapsed = time.time() - start
-                logger.debug("Baseline save completed in %.3fs", elapsed)
-                db_size = self._format_size(self.db_path.stat().st_size)
-                terminalreporter.write_sep(
-                    "=",
-                    f"pytest-difftest: Baseline saved for {count} files in {elapsed:.1f}s ({db_size})",
-                    green=True,
-                )
-
-                # Store git commit SHA in metadata for staleness detection
-                sha = get_git_commit_sha(str(get_rootdir(self.config)))
-                if sha and self.db:
-                    self.db.set_metadata("baseline_commit", sha)
-                    logger.debug("Stored baseline commit SHA: %s", sha[:10])
-
-                # Store scope paths (relative to rootdir) so diff runs can detect mismatches
-                if self.db:
-                    rootdir = str(get_rootdir(self.config))
-                    relative_scopes = relative_scope_paths(self.scope_paths, rootdir)
-                    self.db.set_metadata("baseline_scope", json.dumps(relative_scopes))
-                    self.db.set_metadata("watch_digest", self._watch_digest)
-            except Exception as e:
-                terminalreporter.write_sep(
-                    "=",
-                    f"pytest-difftest: Failed to save baseline: {e}",
-                    red=True,
-                )
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        """Flush independently of pytest's optional terminal summary."""
+        if self.db is None:
+            return
+        try:
+            self._finish_tracking()
+            if self.is_worker:
+                self._flush_test_batch()
+                output = getattr(self.config, "workeroutput")
+                output["difftest_saved"] = self._saved
+                output["difftest_collected"] = self._collected
+                output["difftest_shared_files"] = self._shared_files
                 return
-
-            # Upload baseline if requested
-            if self.upload and self.remote_url:
-                # Close DB first to checkpoint WAL into single file
-                if self.db:
-                    try:
-                        self.db.close()
-                    except Exception:
-                        pass
-                try:
-                    self.storage = upload_baseline(
-                        self.storage,
-                        self.remote_url,
-                        self.remote_key,
-                        self.db_path,
-                        logger,
-                    )
-                except Exception as e:
-                    terminalreporter.write_sep(
-                        "=",
-                        f"pytest-difftest: Failed to upload baseline to remote storage: {e}",
-                        red=True,
-                    )
-            return
-
-        if self.deselected_items:
-            terminalreporter.write_sep(
-                "=",
-                f"pytest-difftest: {len(self.deselected_items)} tests deselected",
-                green=True,
+            save = (
+                self.baseline
+                and not self.config.option.collectonly
+                and exitstatus
+                in (
+                    pytest.ExitCode.OK,
+                    pytest.ExitCode.TESTS_FAILED,
+                    pytest.ExitCode.NO_TESTS_COLLECTED,
+                )
             )
+            if save:
+                if self._worker_error:
+                    raise RuntimeError("An xdist worker failed to report saved tests")
+                self._flush_test_batch()
+                self._save_baseline(session.testscollected)
+            self.db.close()
+            if save and self.upload and exitstatus != pytest.ExitCode.TESTS_FAILED:
+                self.storage = upload_baseline(
+                    self.storage,
+                    self.remote_url,
+                    self.remote_key,
+                    self.db_path,
+                    logger,
+                )
+        except Exception as exc:
+            logger.error("pytest-difftest: Could not finalize baseline: %s", exc)
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
-        # Close database to checkpoint WAL and remove -wal/-shm files
-        if self.db:
-            try:
-                self.db.close()
-            except Exception:
-                pass  # Ignore close errors
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
+    """Observe import-time calls before conftests and test modules are loaded."""
+    options = getattr(early_config, "known_args_namespace")
+    if getattr(options, "diff_baseline", False) and not options.collectonly:
+        tracker = CollectionTracker(early_config.rootpath)
+        if tracker.start():
+            early_config.stash[_COLLECTION] = tracker
+            early_config.add_cleanup(lambda: tracker.stop())
+        else:
+            logger.warning(
+                "pytest-difftest: Cannot track collection while another profiler is active"
+            )
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -879,14 +643,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--diff-batch-size",
         type=int,
-        default=20,
+        default=None,
         help="Number of test executions to batch before DB write (default: 20, larger = faster but more memory)",
     )
 
     group.addoption(
         "--diff-cache-size",
         type=int,
-        default=100_000,
+        default=None,
         help="Maximum fingerprints to cache in memory (default: 100000, increase for very large codebases)",
     )
 
@@ -895,6 +659,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=str,
         default=None,
         help="Remote storage URL for a single baseline DB file (e.g. s3://bucket/baseline.db)",
+    )
+
+    group.addoption(
+        "--diff-expected-commit",
+        help="Require a baseline from this exact Git commit when running --diff",
     )
 
     group.addoption(
@@ -939,38 +708,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register the plugin"""
-    if (
-        config.getoption("--diff")
-        or config.getoption("--diff-baseline")
-        or config.getoption("--diff-force")
+    if config.getoption("--diff-force") and not config.getoption("--diff-baseline"):
+        raise pytest.UsageError("--diff-force requires --diff-baseline")
+    if config.getoption("--diff-upload") and config.option.collectonly:
+        raise pytest.UsageError("--diff-upload requires test execution")
+    if config.getoption("--diff-upload") and not config.getoption("--diff-baseline"):
+        raise pytest.UsageError("--diff-upload requires --diff-baseline")
+    if config.getoption("--diff-expected-commit") is not None and (
+        not config.getoption("--diff") or config.getoption("--diff-baseline")
     ):
+        raise pytest.UsageError("--diff-expected-commit requires --diff")
+    if config.getoption("--diff") or config.getoption("--diff-baseline"):
         plugin = PytestDiffPlugin(config)
         config.pluginmanager.register(plugin, "pytest_difftest")
 
 
-try:
-    import pytest
-
-    @pytest.hookimpl(optionalhook=True)
-    def pytest_configure_node(node: Any) -> None:
-        """xdist hook: controller sends data to workers.
-
-        This is called by the xdist controller for each worker node before
-        tests start running. We use it to pass the DB path to workers.
-
-        The optionalhook=True tells pluggy to skip validation when xdist
-        is not installed.
-        """
-        plugin = node.config.pluginmanager.get_plugin("pytest_difftest")
-        if plugin is None or not plugin.enabled:
-            return
-
-        # Pass DB path to worker via workerinput dict
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """Send only serializable selection data to xdist workers."""
+    plugin = node.config.pluginmanager.get_plugin("pytest_difftest")
+    if plugin is not None:
         node.workerinput["pytest_difftest_db_path"] = str(plugin.db_path)
-        node.workerinput["pytest_difftest_initialized"] = True
-
-        # execnet serializes Python sets, but cannot serialize Rust ChangedFiles.
-        node.workerinput["pytest_difftest_watch_changed"] = plugin._watch_changed
         node.workerinput["pytest_difftest_selection"] = plugin._early_diff_data
-except ImportError:
-    pass
