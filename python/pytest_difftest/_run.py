@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import sqlite3
-from contextlib import closing
 
 import pytest
 
 from pytest_difftest import _core
 from pytest_difftest._config import database_path, remote_location
-from pytest_difftest._storage_ops import check_expected_commit, init_storage
+from pytest_difftest._storage_ops import init_storage
 from pytest_difftest._watch import request_digest
 from pytest_difftest.plugin import BASELINE_FORMAT, PYTHON_VERSION
 
@@ -32,28 +29,19 @@ def _unaffected(config: pytest.Config, args: list[str]) -> int:
         init_storage(None, url).download(key, path)
     if not path.is_file():
         return 0
-    # Read a single snapshot without creating or migrating any database.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        meta = dict(db.execute("SELECT dataid, data FROM metadata"))
-        check_expected_commit(meta.get("baseline_commit"), options.diff_expected_commit)
-        if (
-            meta.get("baseline_request") != request
-            or meta.get("baseline_format") != BASELINE_FORMAT
-            or meta.get("baseline_python") != PYTHON_VERSION
-            or meta.get("baseline_failed_nodeids") != "[]"
-            or meta.get("baseline_partial_files") != "[]"
-            or meta.get("baseline_untracked_files") != "[]"
-        ):
+    required = {
+        "baseline_request": request,
+        "baseline_format": BASELINE_FORMAT,
+        "baseline_python": PYTHON_VERSION,
+        "baseline_failed_nodeids": "[]",
+        "baseline_partial_files": "[]",
+        "baseline_untracked_files": "[]",
+    }
+    if options.diff_expected_commit is not None:
+        if not options.diff_expected_commit:
             return 0
-        collected = set(json.loads(meta["baseline_collected_nodeids"]))
-        recorded = {row[0] for row in db.execute("SELECT test_name FROM test_execution")}
-        if not collected or collected != recorded:
-            return 0
-        hashes = dict(db.execute("SELECT filename, fsha FROM baseline_fp"))
-        if any(nid.partition("::")[0] not in hashes for nid in collected):
-            return 0
-        return len(collected) if _core.sources_unchanged(str(config.rootpath), hashes) else 0
+        required["baseline_commit"] = options.diff_expected_commit
+    return _core.unchanged_test_count(str(path), str(config.rootpath), required)
 
 
 class _Preflight:

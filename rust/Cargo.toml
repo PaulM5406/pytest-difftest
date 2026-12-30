@@ -15,7 +15,7 @@ pyo3 = { version = "0.25", features = ["extension-module"] }
 rustpython-parser = "0.3"
 rustpython-parser-core = "0.3"
 rusqlite = { version = "0.31", features = ["bundled", "blob"] }
-rayon = "1.8"
+rayon = "1.9"
 lru = "0.12"
 ahash = "0.8"
 crc32fast = "1.4"

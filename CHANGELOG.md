@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+## [v0.4.1] - 2026-12-30
+
+### Changed
+
+- Reuse coverage collectors across short batches of tests while clearing each test's line data. Older coverage.py versions without file purging keep the previous behavior.
+- Close in-memory coverage databases after each batch, including the final partial batch, where coverage.py supports explicit closure.
+- Scan source directories in parallel and load the SQLite snapshot concurrently during change detection. The scan still checks file contents and requires no baseline migration.
+- Verify the recorded tests and source hashes for `pytest-difftest run` in Rust. This avoids copying the file index through Python while keeping a single read-only SQLite snapshot.
+
 ## [v0.4.0] - 2026-12-30
 
 ### Added

@@ -285,6 +285,29 @@ ruff check python/ && ruff format python/       # Python lint
 ty check python/                                # Type check
 ```
 
+### Comparing performance
+
+Install the reference and candidate wheels in two clean virtual environments.
+Use release builds with the same Python, pytest, coverage.py and plugin dependencies.
+Give each checkout its own Cargo target directory when building the wheels.
+Run the comparison from the repository root.
+
+```bash
+python benchmarks/compare.py /path/to/before/bin/python /path/to/after/bin/python --rounds 7
+```
+
+The benchmark generates 1,000 tests and 10,000 additional Python files. Use
+`--extra-files 0` to measure a small checkout. Each pair builds a fresh baseline,
+checks an unchanged request, then changes one function. The script compares the
+recorded dependencies and verifies which test runs with both `pytest-difftest run`
+and `pytest --diff`. The median elapsed times include process startup. The script
+discards a warm-up pair and alternates the order of the two builds.
+
+On machines with more than 16 available CPUs, change detection and the early
+source check use up to 16 readers by default to limit file system contention.
+Set `RAYON_NUM_THREADS` to choose a different level of parallelism for the Rust
+core. Set it before starting pytest and use the same value for both builds.
+
 ## Credits
 
 Inspired by [pytest-testmon](https://github.com/tarpas/pytest-testmon). Built with [RustPython's parser](https://github.com/RustPython/Parser), [PyO3](https://github.com/PyO3/pyo3), and [Maturin](https://github.com/PyO3/maturin).

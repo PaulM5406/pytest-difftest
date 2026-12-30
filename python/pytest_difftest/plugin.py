@@ -22,7 +22,6 @@ from pytest_difftest._config import (
     check_scope_mismatch,
     database_path,
     get_config_value,
-    get_rootdir,
     get_scope_paths,
     get_workerinput,
     relative_scope_paths,
@@ -42,6 +41,9 @@ BASELINE_FORMAT = "5"
 _COLLECTION = pytest.StashKey[CollectionTracker]()
 _REQUEST = pytest.StashKey[tuple[str, tuple[str, ...]]]()
 PYTHON_VERSION = ".".join(map(str, sys.version_info[:3]))
+# The collector revisits every file it has seen on each flush. Bound that
+# work independently of DB batches, including when tests fail.
+_COLLECTOR_RESET_INTERVAL = 32
 
 logger = logging.getLogger("pytest_difftest")
 
@@ -106,6 +108,7 @@ class PytestDiffPlugin:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db: _core.PytestDiffDatabase | None = None
         self.cov: Any = None
+        self._tests_since_reset = 0
         self.fp_cache: _core.FingerprintCache | None = (
             None  # Fingerprint cache for avoiding re-parsing
         )
@@ -182,7 +185,7 @@ class PytestDiffPlugin:
 
             start = time.monotonic()
             changed = _core.detect_changes(
-                str(self.db_path), str(get_rootdir(config)), self.scope_paths
+                str(self.db_path), str(config.rootpath), self.scope_paths
             )
             if changed.requires_full_run or self._shared_code_changed(changed):
                 logger.info(
@@ -259,7 +262,7 @@ class PytestDiffPlugin:
 
     @staticmethod
     def _explicit_paths(config: pytest.Config, *, partial_only: bool = False) -> set[str]:
-        root = get_rootdir(config)
+        root = config.rootpath
         paths = set()
         for arg in config.args:
             path, separator, _ = arg.partition("::")
@@ -325,7 +328,7 @@ class PytestDiffPlugin:
                             self.remote_key,
                             self.db,
                             self.db_path,
-                            str(get_rootdir(config)),
+                            str(config.rootpath),
                             logger,
                             expected_commit=self.expected_commit,
                         )
@@ -343,7 +346,7 @@ class PytestDiffPlugin:
                 self.db.set_metadata("remote_baseline_etag", "")
                 # Fingerprint the inputs before testing them. A second hash pass
                 # at the end prevents publishing edits made during the run.
-                root = str(get_rootdir(config))
+                root = str(config.rootpath)
                 self._baseline_commit = get_git_commit_sha(root)
                 started = time.monotonic()
                 self._baseline_count = _core.save_baseline(
@@ -363,7 +366,7 @@ class PytestDiffPlugin:
         # "source" makes get_data() scan the project after every test. Recent
         # coverage versions also treat literal brackets as a glob in "source".
         # For special paths use coverage's defaults and let Rust filter by root.
-        root = get_rootdir(config).resolve()
+        root = config.rootpath.resolve()
         prefix = Path(sys.prefix).resolve()
         local_env = root in prefix.parents
         use_glob = not any(char in str(prefix if local_env else root) for char in "*?[]")
@@ -375,6 +378,7 @@ class PytestDiffPlugin:
             # An explicit include overrides coverage's default exclusion of site-packages.
             omit=[str(prefix / "*")] if use_glob and local_env else None,
         )
+        config.add_cleanup(self._reset_coverage)
         logger.debug("Coverage initialized in %.3fs", time.time() - cov_start)
 
     def pytest_ignore_collect(self, collection_path: Path, config: pytest.Config) -> bool | None:
@@ -397,15 +401,11 @@ class PytestDiffPlugin:
             return None
 
         try:
-            rel = collection_path.relative_to(get_rootdir(config)).as_posix()
+            rel = collection_path.relative_to(config.rootpath).as_posix()
         except ValueError:
             return None
 
-        # Only skip test files (non-test .py files are not collected anyway)
-        if not self._is_test_file(rel):
-            return None
-
-        if rel in self._early_diff_data["ignored_files"]:
+        if rel in self._early_diff_data["ignored_files"] and self._is_test_file(rel):
             return True
 
         return None
@@ -501,20 +501,46 @@ class PytestDiffPlugin:
             # Even a failed test can warm a cache used by the next test.
             self._record_test(report.nodeid)
         finally:
-            self.cov.erase()
             self._test_file = ""
+
+    def _take_coverage(self) -> dict[str, list[int]]:
+        """Drain this test's lines while retaining the collector's file filters."""
+        data = self.cov.get_data()
+        files = data.measured_files()
+        try:
+            return {
+                filename: lines
+                for filename in files
+                if filename.endswith(".py") and (lines := data.lines(filename))
+            }
+        finally:
+            # Some coverage.py versions reset the file index on erase() but
+            # retain its SQLite rows in memory. Drop those rows first.
+            purge = getattr(data, "purge_files", None)
+            if purge is not None and files:
+                purge(files)
+            self._tests_since_reset += 1
+            if purge is None or self._tests_since_reset >= _COLLECTOR_RESET_INTERVAL:
+                self._reset_coverage(data)
+            else:
+                data.erase()
+
+    def _reset_coverage(self, data: Any = None) -> None:
+        if not self._tests_since_reset:
+            return
+        if data is None:
+            data = self.cov.get_data()
+        self.cov.erase()
+        # Some coverage.py versions keep every old data object until exit.
+        # Release its in-memory SQLite connection while we still have it.
+        if (close := getattr(data, "close", None)) is not None:
+            close(force=True)
+        self._tests_since_reset = 0
 
     def _record_test(self, nodeid: str) -> None:
         duration = time.monotonic() - self._started
-        root = str(get_rootdir(self.config))
-        data = self.cov.get_data()
-        # Coverage already returns canonical absolute paths. Rust filters the
-        # project and test scope, so avoid resolving each file again per test.
-        coverage_map = {
-            filename: lines
-            for filename in data.measured_files()
-            if filename.endswith(".py") and (lines := data.lines(filename))
-        }
+        root = str(self.config.rootpath)
+        coverage_map = self._take_coverage()
         fingerprints, untracked_cache = _core.process_coverage_with_shared(
             coverage_map,
             root,
@@ -556,7 +582,7 @@ class PytestDiffPlugin:
     def _save_baseline(self, scheduled: int, exitstatus: int) -> None:
         assert self.db is not None
         start = time.monotonic()
-        root = str(get_rootdir(self.config))
+        root = str(self.config.rootpath)
         changed = _core.detect_changes(str(self.db_path), root, self.scope_paths)
         if (
             changed.has_changes()

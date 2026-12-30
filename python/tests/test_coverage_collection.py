@@ -2,12 +2,13 @@
 
 from pathlib import Path
 from runpy import run_path
+from unittest.mock import Mock
 
 # Import the extension before pytester snapshots sys.modules. Reloading
 # coverage.tracer inside each fixture loses its CTracer on Python 3.9.
 from coverage import CoverageData
 
-from pytest_difftest.plugin import PytestDiffPlugin
+from pytest_difftest.plugin import _COLLECTOR_RESET_INTERVAL, PytestDiffPlugin
 
 
 def _measure(pytester, root: Path, module: Path) -> CoverageData:
@@ -50,3 +51,50 @@ def test_coverage_excludes_the_local_virtual_environment(pytester, monkeypatch):
     data = _measure(pytester, pytester.path, executed)
 
     assert {Path(f) for f in data.measured_files()} == {executed.resolve()}
+
+
+def test_repeated_calls_stay_isolated_across_collector_resets(pytester):
+    rules = pytester.makepyfile(rules="def left(): return 1\n\ndef right(): return 2")
+    pairs = _COLLECTOR_RESET_INTERVAL + 1
+    pytester.makepyfile(
+        test_rules=f"""
+            import pytest
+            from rules import left, right
+
+            @pytest.mark.parametrize("index", range({2 * pairs}))
+            def test_rule(index):
+                if index % 2:
+                    assert right() == 2
+                else:
+                    assert left() == 1
+        """
+    )
+    pytester.runpytest_subprocess("--diff-baseline", "--diff-batch-size=1000").assert_outcomes(
+        passed=2 * pairs
+    )
+    rules.write_text(rules.read_text().replace("return 1", "return 100"))
+    # Missing a repeated call loses a failure. Leaking a previous test's
+    # lines also selects a passing case from the other half of the suite.
+    pytester.runpytest_subprocess("--diff").assert_outcomes(failed=pairs, deselected=pairs)
+
+
+def test_reset_releases_in_memory_databases(pytester, monkeypatch):
+    module = pytester.makepyfile(example="x = 1")
+    config = pytester.parseconfig("--diff-baseline")
+    plugin = PytestDiffPlugin(config)
+    plugin._init_coverage(config)
+    plugin._tests_since_reset = _COLLECTOR_RESET_INTERVAL - 1
+    for batch in ("full", "partial"):
+        plugin.cov.start()
+        try:
+            run_path(str(module))
+        finally:
+            plugin.cov.stop()
+        data = plugin.cov.get_data()
+        close = Mock(wraps=getattr(data, "close", None))
+        monkeypatch.setattr(data, "close", close, raising=False)
+        assert plugin._take_coverage()[str(module.resolve())] == [1]
+        if batch == "partial":
+            plugin._reset_coverage()
+        # Recent coverage.py versions also close the database inside erase().
+        close.assert_called_with(force=True)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+
 import pytest
 
 xdist = pytest.importorskip("xdist")
@@ -61,9 +63,9 @@ class TestXdistDiff:
         calc = baselined_project.path / "mylib" / "calculator.py"
         calc.write_text(calc.read_text().replace("a + b", "a + b + 0"))
 
-        result = baselined_project.runpytest_subprocess(
-            "--diff", "-n", "2", "--dist=worksteal", "-v"
-        )
+        # Older supported xdist releases lack the worksteal scheduler.
+        dist = "worksteal" if find_spec("xdist.scheduler.worksteal") else "load"
+        result = baselined_project.runpytest_subprocess("--diff", "-n", "2", f"--dist={dist}", "-v")
         result.assert_outcomes(passed=1)
         result.stdout.fnmatch_lines(["*test_add*"])
         result.stderr.no_fnmatch_line("*Traceback*")
