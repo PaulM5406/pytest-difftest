@@ -33,6 +33,8 @@ def test_coverage_only_measures_executed_project_files(pytester):
 
 def test_coverage_treats_brackets_in_root_as_literal(pytester):
     executed = pytester.makepyfile(**{"project[2]/module.py": "x = 1"})
+    # A glob would silently select this sibling instead of the real checkout.
+    pytester.makepyfile(**{"project2/sibling.py": "x = 2"})
 
     data = _measure(pytester, executed.parent, executed)
 

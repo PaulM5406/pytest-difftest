@@ -355,8 +355,9 @@ class PytestDiffPlugin:
         import coverage
 
         cov_start = time.time()
-        # "source" makes get_data() scan the project for unexecuted files after every
-        # test. Use an include glob unless the project path itself contains glob syntax.
+        # "source" makes get_data() scan the project after every test. Recent
+        # coverage versions also treat literal brackets as a glob in "source".
+        # For special paths use coverage's defaults and let Rust filter by root.
         root = get_rootdir(config).resolve()
         prefix = Path(sys.prefix).resolve()
         local_env = root in prefix.parents
@@ -368,7 +369,6 @@ class PytestDiffPlugin:
             include=[str(root / "*")] if use_glob else None,
             # An explicit include overrides coverage's default exclusion of site-packages.
             omit=[str(prefix / "*")] if use_glob and local_env else None,
-            source=None if use_glob else [str(root)],
         )
         logger.debug("Coverage initialized in %.3fs", time.time() - cov_start)
 
