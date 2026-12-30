@@ -88,7 +88,8 @@ def test_failed_copy_preserves_previous_snapshot_and_allows_retry(tmp_path, oper
     assert db.get_affected_tests({fp.filename: fp.checksums}) == ["a"]
     _core.PytestDiffDatabase(str(source_path)).close()
     copy(str(source_path))
-    assert db.get_metadata("baseline_commit") == "incoming"
+    expected = "incoming" if operation == "import_baseline_from" else ""
+    assert db.get_metadata("baseline_commit") == expected
 
 
 def test_merge_keeps_failed_tests_from_all_shards(tmp_path):

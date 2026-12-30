@@ -759,7 +759,8 @@ impl PytestDiffDatabase {
     fn merge_metadata(conn: &Connection) -> Result<()> {
         let mut stmt = conn.prepare(
             "SELECT src.dataid, src.data, dst.data FROM source_db.metadata src
-             LEFT JOIN metadata dst USING (dataid)",
+             LEFT JOIN metadata dst USING (dataid)
+             WHERE src.dataid != 'baseline_commit'",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -914,7 +915,8 @@ impl PytestDiffDatabase {
         })
     }
 
-    fn check_merge_compatibility(conn: &Connection, source_has_metadata: bool) -> Result<()> {
+    /// Validate the two snapshots and return their common revision, if known.
+    fn checked_merge_commit(conn: &Connection, source_has_metadata: bool) -> Result<String> {
         let metadata = |key: &str| -> Result<(Option<String>, Option<String>)> {
             let current = conn
                 .query_row("SELECT data FROM metadata WHERE dataid = ?1", [key], |r| {
@@ -945,8 +947,9 @@ impl PytestDiffDatabase {
             [],
             |r| r.get(0),
         )?;
+        let (commit, incoming_commit) = metadata("baseline_commit")?;
         if empty {
-            return Ok(());
+            return Ok(incoming_commit.unwrap_or_default());
         }
         anyhow::ensure!(
             current == incoming,
@@ -959,10 +962,10 @@ impl PytestDiffDatabase {
 
         // Legacy snapshots without a revision supported replacing a single file.
         // For sharded snapshots a replacement would silently invalidate dependencies.
-        let (commit, incoming_commit) = metadata("baseline_commit")?;
-        if current.is_some()
-            || (commit == incoming_commit && commit.as_deref().is_some_and(|s| !s.is_empty()))
-        {
+        let common = commit
+            .filter(|value| Some(value) == incoming_commit.as_ref())
+            .unwrap_or_default();
+        if current.is_some() || !common.is_empty() {
             let conflict: Option<String> = conn.query_row(
                 "SELECT src.filename FROM source_db.baseline_fp src
                  JOIN baseline_fp dst USING (filename)
@@ -973,13 +976,13 @@ impl PytestDiffDatabase {
                 anyhow::bail!("Conflicting baseline fingerprints for {filename}");
             }
         }
-        Ok(())
+        Ok(common)
     }
 
     fn merge_baseline_from_internal(&mut self, source_db_path: &str) -> Result<ImportResult> {
         self.with_source_db(source_db_path, |conn| {
             let source_has_metadata = Self::source_table_exists(conn, "metadata")?;
-            Self::check_merge_compatibility(conn, source_has_metadata)?;
+            let commit = Self::checked_merge_commit(conn, source_has_metadata)?;
             let baseline_count = conn
                 .execute(
                     "INSERT OR REPLACE INTO baseline_fp (filename, method_checksums, mtime, fsha, created_at)
@@ -992,6 +995,12 @@ impl PytestDiffDatabase {
             if source_has_metadata {
                 Self::merge_metadata(conn)?;
             }
+            // Keep an explicit empty revision for mixed or unversioned inputs.
+            // A later merge must not assign a revision to the entire aggregate.
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata (dataid, data) VALUES ('baseline_commit', ?1)",
+                [commit],
+            )?;
 
             // Merge test execution data if source has those tables (backward compat)
             let test_execution_count = if Self::source_table_exists(conn, "test_execution")? {

@@ -133,3 +133,53 @@ def test_shared_calls_in_different_shards_are_combined(tmp_path):
     assert json.loads(target.get_metadata("baseline_shared_blocks") or "{}") == {
         "service.py": [0, 1, 42]
     }
+
+
+@pytest.mark.parametrize(
+    ("revisions", "expected"),
+    [
+        (["a", "a", "a"], "a"),
+        (["a", "b", "b"], ""),
+        (["a", "b", "a"], ""),
+        (["a", None, "a"], ""),
+        ([None, "a", "a"], ""),
+        (["a", "", "a"], ""),
+    ],
+)
+def test_merge_keeps_only_a_revision_shared_by_every_shard(tmp_path, revisions, expected):
+    combined = tmp_path / "combined.db"
+    db = _core.PytestDiffDatabase(str(combined))
+    for index, revision in enumerate(revisions):
+        shard = tmp_path / f"shard-{index}.db"
+        source = _core.PytestDiffDatabase(str(shard))
+        if revision is not None:
+            source.set_metadata("baseline_commit", revision)
+        source.close()
+        db.merge_baseline_from(str(shard))
+    assert db.get_metadata("baseline_commit") == expected
+    db.close()
+
+    # A previous aggregate is itself a possible input to a second merge.
+    for index, paths in enumerate(((combined, shard), (shard, combined))):
+        nested = _core.PytestDiffDatabase(str(tmp_path / f"nested-{index}.db"))
+        for path in paths:
+            nested.merge_baseline_from(str(path))
+        assert nested.get_metadata("baseline_commit") == expected
+
+
+def test_mixed_revision_merge_cannot_satisfy_a_pinned_download(pytester):
+    from pytest_difftest.cli import merge_databases
+
+    pytester.makepyfile("def test_example(): pass")
+    first = pytester.path / "one.db"
+    last = pytester.path / "two.db"
+    merged = pytester.path / "mixed.db"
+    fp = _fingerprint(pytester.path, 1)
+    _shard(first, fp, commit="a" * 40).close()
+    _shard(last, fp, commit="b" * 40).close()
+    assert merge_databases(str(merged), [str(first), str(last)]) == 0
+    result = pytester.runpytest_subprocess(
+        "--diff", f"--diff-remote={merged.as_uri()}", "--diff-expected-commit", "b" * 40
+    )
+    assert result.ret == 1
+    assert "expected " + "b" * 40 in result.stderr.str()

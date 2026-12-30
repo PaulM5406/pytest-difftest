@@ -33,7 +33,7 @@ from pytest_difftest._storage_ops import (
     parse_remote_url,
     upload_baseline,
 )
-from pytest_difftest._watch import watch_digest
+from pytest_difftest._watch import selection_digest
 from pytest_difftest._xdist import is_xdist_worker
 
 # Rebuild snapshots created with older fingerprint and completeness rules.
@@ -328,7 +328,7 @@ class PytestDiffPlugin:
                 except Exception as exc:
                     pytest.exit(f"pytest-difftest: Cannot use baseline: {exc}", returncode=1)
 
-            self._watch_digest = watch_digest(get_rootdir(config), config.getini("diff_watch"))
+            self._watch_digest = selection_digest(config)
             self._run_early_diff_analysis(config)
             if self.baseline and not config.option.collectonly:
                 # A crash during batched writes must invalidate the entire snapshot.
@@ -529,7 +529,7 @@ class PytestDiffPlugin:
         if (
             changed.has_changes()
             or get_git_commit_sha(root) != self._baseline_commit
-            or watch_digest(Path(root), self.config.getini("diff_watch")) != self._watch_digest
+            or selection_digest(self.config) != self._watch_digest
         ):
             raise ValueError("Inputs changed during baseline generation. Rebuild the baseline.")
         # A previous record can outlive a failure, -x, -k, or a narrower
@@ -551,12 +551,16 @@ class PytestDiffPlugin:
             previous = json.loads(self.db.get_metadata("baseline_shared_blocks") or "{}")
             for path, sums in previous.items():
                 blocks[path] = sorted(set(blocks.get(path, [])).union(sums))
+        partial = self._explicit_paths(self.config, partial_only=True)
+        if self.config.getoption("lf", default=False):
+            # --lf may prune siblings before pytest_collection_modifyitems.
+            partial.update(node.partition("::")[0] for node in self._collected)
         metadata = {
             "baseline_collected_nodeids": sorted(self._collected),
             "baseline_shared_files": sorted(files),
             "baseline_shared_blocks": blocks,
             "baseline_failed_nodeids": sorted(self._failed),
-            "baseline_partial_files": sorted(self._explicit_paths(self.config, partial_only=True)),
+            "baseline_partial_files": sorted(partial),
             "baseline_scope": relative_scope_paths(self.scope_paths, root),
         }
         for key, value in metadata.items():

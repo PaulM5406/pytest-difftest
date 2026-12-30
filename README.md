@@ -51,7 +51,9 @@ pytest --diff-baseline --diff-force
 2. **Change Detection** (`--diff`) - Parses modified files with Rust, computes block-level checksums, compares against stored fingerprints.
 3. **Test Selection** - Skips collecting unchanged test files entirely, queries the database for tests depending on changed blocks, runs only those.
 
-With pytest-xdist, the controller computes the file and test selection once and shares it with every local worker.
+With pytest-xdist, the controller computes the file and test selection once and shares it with every local worker. Workers must share the project checkout and the SQLite database. They flush their last batch at session finish, even when the terminal summary is disabled.
+
+Build the reference and run the selection with the same Python version. A missing, interrupted or incompatible baseline runs the requested scope in full. Regenerate references from earlier versions with `pytest --diff-baseline --diff-force`. An empty selection uses pytest's standard exit code 5.
 
 ## Test Selection Behavior
 
@@ -60,7 +62,9 @@ With pytest-xdist, the controller computes the file and test selection once and 
 | No changes | Skips all tests | Skips all tests (incremental) |
 | Changed function body | Runs tests depending on changed blocks | Runs affected tests, updates baseline |
 | Deleted Python file, changed source module signature or constant, changed shared test helper | Runs the full requested scope | Runs the full requested scope and updates the baseline |
-| New test/source file | Runs tests in/depending on the new file | Adds to baseline |
+| New or modified test module | Runs the module | Refreshes the module |
+| New source module | Runs the requested scope, including consumers of optional imports | Rebuilds coverage |
+| Code executed during collection or in shared fixtures | Runs the requested scope when the observed body changes | Refreshes shared dependencies |
 | Failing tests | Always re-selected | Re-run until they pass |
 | Skipped / xfail tests | Deselected (recorded in baseline) | Recorded, deselected on incremental |
 | First run (empty DB) | Runs all tests | Runs all tests |
@@ -68,16 +72,25 @@ With pytest-xdist, the controller computes the file and test selection once and 
 
 ### Selection limits
 
-Coverage starts when each test runs. A module can import a constant before that point.
-To account for this, changes to module-level statements, class attributes or signatures in
-existing source files trigger a full run within the requested pytest scope. The same applies
-to changes in `conftest.py`, shared Python helpers under `test/` or `tests/`, and Python
-files that the bundled parser cannot parse. An unchanged unsupported file keeps its content
-hash and does not trigger a full run on every invocation.
+The plugin measures setup, call and teardown for each test. During collection and shared
+fixture setup it also observes project functions with Python's monitoring API (or the
+current thread's profile hook on older Python versions). A change to one of these shared
+functions runs the requested scope. If the function cannot be matched to an AST block,
+an edit anywhere in that file has the same effect.
 
-Selection can still miss changes to SQL, templates, configuration, dynamic imports, functions
-called only at import time and shared state. Run the full suite before merging. Rebuild an
-older baseline with `pytest --diff-baseline --diff-force` to refresh class fingerprints.
+Changes to module-level statements, class attributes, signatures, `conftest.py`, or shared
+Python helpers under `test/` and `tests/` also run the requested scope. Unsupported Python
+syntax falls back to a file hash. Editing such a file triggers a full run. Edits to watched
+inputs or Python code during baseline generation invalidate the snapshot.
+
+A filtered baseline retains only successful records and reusable tests. Later runs retry
+failed, unrecorded and unfinished tests, including siblings of an explicitly selected node.
+`--collect-only` leaves the previous reference in place.
+
+Selection is a development aid. Run the full suite before merging. Changes to SQL,
+templates, environment variables, subprocesses, dynamic code or shared state can still
+escape detection. Collection tracking can be limited by another active profiler.
+Use `diff_watch` for extra project files.
 
 ## Configuration
 
@@ -102,7 +115,8 @@ diff_watch = ["templates/**/*.jinja2", "sql/**/*.sql", "settings.py"]
 | `--diff-batch-size N` | DB write batch size (default: 20) |
 | `--diff-cache-size N` | Max fingerprints cached in memory (default: 100000) |
 | `--diff-remote URL` | Remote baseline URL (e.g. `s3://bucket/baseline.db`) |
-| `--diff-upload` | Upload baseline to remote after `--diff-baseline` |
+| `--diff-upload` | Upload a successful baseline or shard to the configured remote |
+| `--diff-expected-commit SHA` | Require an exact baseline Git revision with `--diff`, including for cached downloads |
 
 ### pyproject.toml
 
@@ -124,32 +138,41 @@ Share baselines between CI and developers using remote storage.
 | `s3://bucket/path/file.db` | Amazon S3 | `pytest-difftest[s3]` |
 | `file:///path/to/file.db` | Local filesystem | None |
 
-**Basic workflow:**
+Use an immutable object name per commit. Build the baseline on the main branch in a
+clean checkout. An upload or download error returns a nonzero exit code.
 
 ```bash
-# CI (on merge to main)
-pytest --diff-baseline --diff-upload --diff-remote "s3://bucket/baseline.db"
-
-# Developer (auto-fetches latest baseline)
-pytest --diff --diff-remote "s3://bucket/baseline.db"
+revision=$(git rev-parse HEAD)
+pytest --diff-baseline --diff-force --diff-upload --diff-remote "s3://bucket/$revision/baseline.db"
 ```
 
-S3 uses ETag-based caching. Any S3 error aborts the run immediately to avoid silently running without a baseline.
-
-**Parallel CI workflow:**
+On a developer branch, request the reference for the common ancestor. Fetch the
+reference branch first if the local remote-tracking ref is out of date.
 
 ```bash
-# Each CI job uploads its own baseline
-pytest --diff-baseline --diff-upload --diff-remote "s3://bucket/run-123/job-unit.db"
-pytest --diff-baseline --diff-upload --diff-remote "s3://bucket/run-123/job-integration.db"
+base=$(git merge-base HEAD origin/main)
+pytest --diff --diff-expected-commit "$base" --diff-remote "s3://bucket/$base/baseline.db"
+```
 
-# Final step merges and uploads
-pytest-difftest merge s3://bucket/baseline.db s3://bucket/run-123/
+Each CI shard can upload a separate object under a run-specific prefix. Give the
+merge job every expected shard explicitly so a missing shard stops publication.
+
+```bash
+pytest-difftest merge --expected-commit "$revision" "s3://bucket/$revision/baseline.db" \
+  "s3://bucket/$revision/parts/unit.db" "s3://bucket/$revision/parts/integration.db"
 ```
 
 ### CLI: `pytest-difftest merge`
 
-The merge keeps the union of scopes and collected test IDs so failures in earlier shards get retried.
+The merge combines scopes, test IDs, failures and shared dependencies. It rejects
+interrupted or incompatible shards and conflicting fingerprints. Specify
+`--expected-commit` to require the same revision in every input. An unsuccessful
+merge leaves the existing output in place.
+
+Without that option, the merge accepts compatible shards from different revisions
+and warns when their recorded commits differ. If any revision is missing or the
+revisions differ, the result has no commit. Further merges preserve that status.
+A download with `--diff-expected-commit` rejects such a snapshot.
 
 ```bash
 # Merge local files
