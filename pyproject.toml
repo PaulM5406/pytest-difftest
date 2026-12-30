@@ -63,6 +63,7 @@ features = ["pyo3/extension-module"]
 compatibility = "manylinux2014"
 
 [tool.pytest.ini_options]
+addopts = "-p pytester"
 testpaths = ["python/tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
