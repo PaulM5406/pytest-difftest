@@ -262,7 +262,7 @@ class PytestDiffPlugin:
 
     @staticmethod
     def _explicit_paths(config: pytest.Config, *, partial_only: bool = False) -> set[str]:
-        root = config.rootpath
+        root = config.rootpath.resolve()
         paths = set()
         for arg in config.args:
             path, separator, _ = arg.partition("::")
@@ -367,6 +367,8 @@ class PytestDiffPlugin:
         # coverage versions also treat literal brackets as a glob in "source".
         # For special paths use coverage's defaults and let Rust filter by root.
         root = config.rootpath.resolve()
+        # coverage.py reports resolved filenames even when pytest uses a junction.
+        self._coverage_root = root
         prefix = Path(sys.prefix).resolve()
         local_env = root in prefix.parents
         use_glob = not any(char in str(prefix if local_env else root) for char in "*?[]")
@@ -441,7 +443,7 @@ class PytestDiffPlugin:
             if self._cache_tracker.start():
                 self.config.add_cleanup(lambda: self._cache_tracker.stop())
             self._loaded_files = {
-                name
+                self._cache_tracker.resolve_filename(name)
                 for module in list(sys.modules.values())
                 if isinstance(name := getattr(module, "__file__", None), str)
             }
@@ -482,7 +484,7 @@ class PytestDiffPlugin:
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> None:
         """Measure setup, the test body and teardown as one execution."""
         if self.cov is not None:
-            self._test_file = str(item.path)
+            self._test_file = self._cache_tracker.resolve_filename(str(item.path))
             self._cache_tracker.observed.clear()
             self._started = time.monotonic()
             self.cov.start()
@@ -539,7 +541,7 @@ class PytestDiffPlugin:
 
     def _record_test(self, nodeid: str) -> None:
         duration = time.monotonic() - self._started
-        root = str(self.config.rootpath)
+        root = str(self._coverage_root)
         coverage_map = self._take_coverage()
         fingerprints, untracked_cache = _core.process_coverage_with_shared(
             coverage_map,

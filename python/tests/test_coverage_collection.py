@@ -1,13 +1,17 @@
 """Regression tests for the per-test coverage collector."""
 
+import sys
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import Mock
+
+import pytest
 
 # Import the extension before pytester snapshots sys.modules. Reloading
 # coverage.tracer inside each fixture loses its CTracer on Python 3.9.
 from coverage import CoverageData
 
+from pytest_difftest._config import relative_scope_paths
 from pytest_difftest.plugin import _COLLECTOR_RESET_INTERVAL, PytestDiffPlugin
 
 
@@ -30,6 +34,31 @@ def test_coverage_only_measures_executed_project_files(pytester):
     data = _measure(pytester, pytester.path, executed)
 
     assert {Path(f) for f in data.measured_files()} == {executed.resolve()}
+
+
+def test_coverage_matches_resolved_paths_under_an_alias(pytester, monkeypatch):
+    module = pytester.makepyfile(**{"repo/pkg/nested/module.py": "x = 1"})
+    alias = pytester.path / "alias"
+    alias.symlink_to(pytester.path / "repo", target_is_directory=True)
+    config = pytester.parseconfig("--diff-baseline", f"--rootdir={alias}")
+    plugin = PytestDiffPlugin(config)
+    plugin._init_coverage(config)
+    monkeypatch.setitem(
+        sys.modules, "sample_alias", Mock(__file__=str(alias / "pkg/nested/module.py"))
+    )
+    monkeypatch.setattr(plugin._cache_tracker, "start", lambda: False)
+    plugin.pytest_collection_finish(pytest.Session.from_config(config))
+    test = alias / "test_example.py"
+    test.write_text("def test_value(): pass")
+    plugin.pytest_runtest_protocol(Mock(path=test), None)
+    try:
+        run_path(str(module))
+    finally:
+        plugin.cov.stop()
+    plugin._record_test("test_example.py::test_value")
+    assert [fp.filename for fp in plugin.test_execution_batch[0][1]] == ["pkg/nested/module.py"]
+    assert not plugin._shared_blocks
+    assert relative_scope_paths([str(module.parent.resolve())], str(alias)) == ["pkg/nested"]
 
 
 def test_coverage_treats_brackets_in_root_as_literal(pytester):

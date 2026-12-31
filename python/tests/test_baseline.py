@@ -99,6 +99,7 @@ def test_save_baseline_function():
         # Open database and verify baselines were saved
         db = _core.PytestDiffDatabase(str(db_path))
         stats = db.get_stats()
+        db.close()
         assert stats["baseline_count"] == 3, "Should have 3 baselines in database"
 
 

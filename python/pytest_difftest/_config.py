@@ -114,10 +114,12 @@ def relative_scope_paths(scope_paths: list[str], rootdir: str) -> list[str]:
 
     Paths equal to rootdir become ``'.'``.
     """
+    # get_scope_paths resolves each argument, including directory junctions.
+    root = Path(rootdir).resolve()
     result: list[str] = []
     for p in scope_paths:
         try:
-            result.append(str(Path(p).relative_to(rootdir)))
+            result.append(Path(p).relative_to(root).as_posix())
         except ValueError:
             result.append(p)
     return result
@@ -162,14 +164,14 @@ def check_scope_mismatch(
     current_display = ", ".join(current_scope) or "."
     if is_baseline:
         logger.warning(
-            "⚠ pytest-difftest: Scope mismatch — baseline was built with [%s] "
+            "pytest-difftest: Scope mismatch - baseline was built with [%s] "
             "but current run uses [%s]. Running all tests to rebuild baseline.",
             baseline_display,
             current_display,
         )
     else:
         logger.warning(
-            "⚠ pytest-difftest: Scope mismatch — baseline was built with [%s] "
+            "pytest-difftest: Scope mismatch - baseline was built with [%s] "
             "but current run uses [%s]. "
             "Some tests may not be selected. "
             "Consider re-running: pytest --diff-baseline %s",

@@ -8,7 +8,9 @@
 // - Automatic cleanup of old test executions
 
 use anyhow::{Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{
+    MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use pyo3::prelude::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -91,7 +93,7 @@ impl SelectionSnapshot {
 /// - In-memory cache for frequently accessed data
 #[pyclass(unsendable)]
 pub struct PytestDiffDatabase {
-    conn: Arc<RwLock<Connection>>,
+    conn: RwLock<Option<Connection>>,
     cache: Arc<Cache>,
 }
 
@@ -135,9 +137,8 @@ impl PytestDiffDatabase {
         // Create schema
         Self::create_schema(&conn)?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
         Ok(Self {
-            conn: Arc::new(RwLock::new(conn)),
+            conn: RwLock::new(Some(conn)),
             cache: Arc::new(Cache::new()),
         })
     }
@@ -149,19 +150,35 @@ impl PytestDiffDatabase {
         Ok(())
     }
 
-    /// Close database and checkpoint WAL (public Rust API)
+    fn read_conn(&self) -> Result<MappedRwLockReadGuard<'_, Connection>> {
+        RwLockReadGuard::try_map(self.conn.read(), Option::as_ref)
+            .ok()
+            .context("Database is closed")
+    }
+
+    fn write_conn(&self) -> Result<MappedRwLockWriteGuard<'_, Connection>> {
+        RwLockWriteGuard::try_map(self.conn.write(), Option::as_mut)
+            .ok()
+            .context("Database is closed")
+    }
+
+    /// Checkpoint the WAL and release the file handle even if Python keeps the object.
     pub fn close_and_checkpoint(&self) -> Result<()> {
-        let conn = self.conn.write();
-        // Checkpoint WAL to merge changes into main database file
+        let Some(conn) = self.conn.write().take() else {
+            return Ok(());
+        };
+        self.cache.clear();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .context("Failed to checkpoint WAL")?;
-        Ok(())
+        conn.close()
+            .map_err(|(_, error)| error)
+            .context("Failed to close database")
     }
 
     /// Store or retrieve fingerprint ID (used in tests)
     #[cfg(test)]
     fn get_or_create_fingerprint(&self, fp: &Fingerprint) -> Result<i64> {
-        let conn = self.conn.write();
+        let conn = self.write_conn()?;
 
         // Serialize checksums to blob
         let checksums_blob = serialize_checksums(&fp.checksums);
@@ -205,7 +222,7 @@ impl PytestDiffDatabase {
     /// Get stored fingerprint from database, bypassing cache
     /// This should be used for change detection to ensure we get the latest stored value
     pub fn get_fingerprint_no_cache(&self, filename: &str) -> Result<Option<Fingerprint>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
 
         conn.query_row(
             "SELECT filename, method_checksums, mtime, fsha
@@ -239,7 +256,7 @@ impl PytestDiffDatabase {
             return Ok(Some(cached));
         }
 
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
 
         let result = conn
             .query_row(
@@ -422,7 +439,9 @@ impl PytestDiffDatabase {
 
     /// Clear all baseline fingerprints
     fn clear_baseline(&mut self) -> PyResult<()> {
-        let conn = self.conn.write();
+        let conn = self
+            .write_conn()
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         conn.execute("DELETE FROM baseline_fp", []).map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to clear baseline: {}", e))
         })?;
@@ -509,17 +528,8 @@ impl PytestDiffDatabase {
 
     /// Close the database and checkpoint WAL to remove -wal and -shm files
     fn close(&self) -> PyResult<()> {
-        let conn = self.conn.write();
-        // Checkpoint WAL to merge it into main database file
-        // TRUNCATE mode will truncate the WAL file to zero bytes
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to checkpoint WAL: {}",
-                    e
-                ))
-            })?;
-        Ok(())
+        self.close_and_checkpoint()
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:#}")))
     }
 }
 
@@ -547,7 +557,7 @@ impl PytestDiffDatabase {
         if executions.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.write();
+        let mut conn = self.write_conn()?;
         // Take the writer lock before looking up the environment. Two workers can
         // otherwise both see an empty table and race to insert the first row.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -625,7 +635,7 @@ impl PytestDiffDatabase {
         valid_nodeids: &[String],
         python_version: &str,
     ) -> Result<()> {
-        let mut conn = self.conn.write();
+        let mut conn = self.write_conn()?;
         let tx = conn.transaction()?;
         // Cascades clear stale executions and their dependency links. A shard
         // must never overwrite another shard's newer result with a cached row.
@@ -661,7 +671,7 @@ impl PytestDiffDatabase {
         &self,
         changed_blocks: HashMap<String, Vec<i32>>,
     ) -> Result<Vec<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let snapshot = conn.unchecked_transaction()?;
         // Match each distinct fingerprint once, before expanding it to all the
         // tests that used it. Bind one filename at a time to avoid SQLite's
@@ -705,7 +715,7 @@ impl PytestDiffDatabase {
     }
 
     fn get_recorded_tests_internal(&self) -> Result<Vec<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(RECORDED_TESTS)?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut tests: Vec<String> = rows.collect::<std::result::Result<_, _>>()?;
@@ -714,7 +724,7 @@ impl PytestDiffDatabase {
     }
 
     fn untracked_files_internal(&self, mut observed: HashSet<String>) -> Result<Vec<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT fp.filename FROM file_fp fp
              WHERE NOT EXISTS (SELECT 1 FROM baseline_fp b WHERE b.filename = fp.filename)
@@ -733,7 +743,7 @@ impl PytestDiffDatabase {
     }
 
     fn get_stats_internal(&self) -> Result<HashMap<String, i64>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let mut stats = HashMap::new();
 
         // Count tests
@@ -761,7 +771,7 @@ impl PytestDiffDatabase {
     }
 
     pub fn save_baseline_fingerprint_internal(&mut self, fp: Fingerprint) -> Result<()> {
-        let conn = self.conn.write();
+        let conn = self.write_conn()?;
         let checksums_blob = serialize_checksums(&fp.checksums);
 
         // Use INSERT OR REPLACE to update existing baseline
@@ -781,7 +791,7 @@ impl PytestDiffDatabase {
         fingerprints: Vec<Fingerprint>,
         deleted: &[String],
     ) -> Result<usize> {
-        let mut conn = self.conn.write();
+        let mut conn = self.write_conn()?;
 
         // Start transaction
         let tx = conn.transaction()?;
@@ -898,7 +908,7 @@ impl PytestDiffDatabase {
         if !Path::new(source_db_path).is_file() {
             anyhow::bail!("Source database does not exist: {}", source_db_path);
         }
-        let mut conn = self.conn.write();
+        let mut conn = self.write_conn()?;
         conn.execute("ATTACH DATABASE ?1 AS source_db", [source_db_path])
             .with_context(|| format!("Failed to attach source database: {}", source_db_path))?;
         let result = (|| {
@@ -1182,7 +1192,7 @@ impl PytestDiffDatabase {
         }
 
         // ATTACH requires a write lock
-        let conn = self.conn.write();
+        let conn = self.write_conn()?;
 
         // Attach the source database
         conn.execute("ATTACH DATABASE ?1 AS source_db", params![source_db_path])
@@ -1205,7 +1215,7 @@ impl PytestDiffDatabase {
     }
 
     fn set_metadata_internal(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.write();
+        let conn = self.write_conn()?;
         conn.execute(
             "INSERT OR REPLACE INTO metadata (dataid, data) VALUES (?1, ?2)",
             params![key, value],
@@ -1215,7 +1225,7 @@ impl PytestDiffDatabase {
     }
 
     fn get_metadata_internal(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT data FROM metadata WHERE dataid = ?1",
             params![key],
@@ -1226,7 +1236,7 @@ impl PytestDiffDatabase {
     }
 
     fn get_test_dependencies_internal(&self, test_name: &str) -> Result<Vec<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT fp.filename
              FROM test_execution te
@@ -1241,22 +1251,26 @@ impl PytestDiffDatabase {
     }
 
     fn get_file_dependents_internal(&self, filename: &str) -> Result<Vec<String>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT te.test_name
              FROM test_execution te
              JOIN test_execution_file_fp teff ON te.id = teff.test_execution_id
              JOIN file_fp fp ON teff.fingerprint_id = fp.id
-             WHERE fp.filename = ?1
+             WHERE fp.filename IN (?1, ?2)
              ORDER BY te.test_name",
         )?;
-        let rows = stmt.query_map(params![filename], |row| row.get(0))?;
+        // Also inspect snapshots written with Windows separators by older versions.
+        let rows = stmt.query_map(
+            params![filename.replace('\\', "/"), filename.replace('/', "\\")],
+            |row| row.get(0),
+        )?;
         let tests: Vec<String> = rows.collect::<std::result::Result<_, _>>()?;
         Ok(tests)
     }
 
     fn get_baseline_fingerprint_internal(&self, filename: &str) -> Result<Option<Fingerprint>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
 
         conn.query_row(
             "SELECT filename, method_checksums, mtime, fsha
@@ -1284,7 +1298,7 @@ impl PytestDiffDatabase {
     ///
     /// Returns a HashMap of filename -> Fingerprint for efficient lookup
     pub fn get_all_baseline_fingerprints(&self) -> Result<HashMap<String, Fingerprint>> {
-        let conn = self.conn.read();
+        let conn = self.read_conn()?;
 
         let mut stmt =
             conn.prepare("SELECT filename, method_checksums, mtime, fsha FROM baseline_fp")?;

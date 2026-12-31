@@ -58,18 +58,19 @@ def test_inspect_file_dependents(tmp_path, capsys):
     db = _core.PytestDiffDatabase(db_path)
 
     py_file = _create_py_file(tmp_path, "src/models.py", "class Model:\n    pass\n")
-    fp = _core.calculate_fingerprint(py_file)
+    fp = _core.calculate_fingerprint(py_file, str(tmp_path))
     db.save_test_execution("tests/test_models.py::test_create", [fp], 0.2, False)
     db.save_test_execution("tests/test_models.py::test_delete", [fp], 0.3, False)
     db.close()
 
-    rc = inspect_database(db_path, test=None, file=fp.filename)
-    assert rc == 0
+    for filename in ("src/models.py", r"src\models.py"):
+        rc = inspect_database(db_path, test=None, file=filename)
+        assert rc == 0
 
-    out = capsys.readouterr().out
-    assert "Depended on by 2 test(s)" in out
-    assert "test_create" in out
-    assert "test_delete" in out
+        out = capsys.readouterr().out
+        assert "Depended on by 2 test(s)" in out
+        assert "test_create" in out
+        assert "test_delete" in out
 
 
 def test_inspect_nonexistent_test(tmp_path, capsys):
