@@ -23,7 +23,11 @@ class LocalStorage(BaselineStorage):
         path_str = url.removeprefix("file://")
         if path_str.startswith("localhost/"):
             path_str = path_str.removeprefix("localhost")
-        self.root = Path(unquote(path_str)).resolve()
+        path_str = unquote(path_str)
+        # Path.as_uri() prefixes a Windows drive with a slash (file:///C:/...).
+        if path_str.startswith("/") and Path(path_str[1:]).drive:
+            path_str = path_str[1:]
+        self.root = Path(path_str).resolve()
 
     def upload(self, local_path: Path, remote_key: str) -> None:
         with atomic_destination(self.root / remote_key) as staged:
@@ -41,4 +45,4 @@ class LocalStorage(BaselineStorage):
 
     def list_baselines(self, prefix: str = "") -> list[str]:
         paths = (self.root / prefix).rglob("*.db")
-        return sorted(str(p.relative_to(self.root)) for p in paths if p.is_file())
+        return sorted(p.relative_to(self.root).as_posix() for p in paths if p.is_file())

@@ -9,6 +9,7 @@
 use anyhow::{Context, Result};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,13 +45,50 @@ fn read_sources<T: Send>(read: impl FnOnce() -> T + Send) -> T {
     read()
 }
 
-/// Convert an absolute path to a relative path by stripping the project root prefix.
-/// Falls back to the original path if it doesn't start with project_root.
+/// Compare Windows volumes independently of the verbatim marker added by
+/// canonicalize. Keep the original paths for filesystem access.
+fn relative_path<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        fn volume(prefix: Prefix<'_>) -> Prefix<'_> {
+            match prefix {
+                Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                    Prefix::Disk(drive.to_ascii_uppercase())
+                }
+                Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+                other => other,
+            }
+        }
+
+        let mut file = path.components();
+        let mut base = root.components();
+        if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (file.next(), base.next())
+        {
+            if volume(a.kind()) != volume(b.kind()) {
+                return None;
+            }
+            return file.as_path().strip_prefix(base.as_path()).ok();
+        }
+    }
+    path.strip_prefix(root).ok()
+}
+
+/// Use pytest's slash-separated names in snapshots, coverage and selection.
+fn relative_key<'a>(path: &'a Path, root: &Path) -> Option<Cow<'a, str>> {
+    let name = relative_path(path, root)?.to_str()?;
+    #[cfg(windows)]
+    if name.contains('\\') {
+        return Some(Cow::Owned(name.replace('\\', "/")));
+    }
+    Some(Cow::Borrowed(name))
+}
+
 fn make_relative(abs_path: &str, project_root: &str) -> String {
-    Path::new(abs_path)
-        .strip_prefix(project_root)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| abs_path.to_string())
+    relative_key(Path::new(abs_path), Path::new(project_root))
+        .unwrap_or(Cow::Borrowed(abs_path))
+        .into_owned()
 }
 
 /// Calculate fingerprint for a single Python file
@@ -359,8 +397,8 @@ fn deleted_files(
 ) -> Vec<String> {
     let root = Path::new(project_root);
     for path in scanned {
-        if let Ok(relative) = path.strip_prefix(root) {
-            baselines.remove(relative.to_string_lossy().as_ref());
+        if let Some(relative) = relative_key(path, root) {
+            baselines.remove(relative.as_ref());
         }
     }
 
@@ -403,7 +441,7 @@ fn detect_changes_internal(
     let changed_entries: Vec<_> = python_files
         .par_iter()
         .filter_map(|path| {
-            let rel_path = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+            let rel_path = relative_key(path, &root).unwrap_or_else(|| path.to_string_lossy());
             match check_file_changed_with_baseline(&baselines, path, &rel_path) {
                 Ok(Some(change)) => Some((rel_path.into_owned(), change)),
                 Ok(None) => None,
@@ -427,10 +465,10 @@ fn detect_changes_internal(
         .collect();
     let imports_added = !additions.is_empty()
         && python_files.par_iter().any(|file| {
-            let Some(relative) = file.strip_prefix(project_root).ok().and_then(Path::to_str) else {
+            let Some(relative) = relative_key(file, &root) else {
                 return true;
             };
-            if !baselines.contains_key(relative) {
+            if !baselines.contains_key(relative.as_ref()) {
                 return false;
             }
             std::fs::read_to_string(file).map_or(true, |source| {
@@ -663,10 +701,10 @@ fn check_sources(root: &str, hashes: &HashMap<String, String>) -> bool {
         return false;
     }
     scan.files.par_iter().all(|path| {
-        let Some(name) = path.strip_prefix(&scan.root).ok().and_then(Path::to_str) else {
+        let Some(name) = relative_key(path, &scan.root) else {
             return false;
         };
-        let Some(expected) = hashes.get(name) else {
+        let Some(expected) = hashes.get(name.as_ref()) else {
             return false;
         };
         std::fs::read(path).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == expected)
@@ -793,7 +831,7 @@ pub fn process_coverage_with_shared(
     tracked: Option<HashMap<String, HashSet<usize>>>,
 ) -> (Vec<Fingerprint>, bool) {
     let project_root_path = Path::new(project_root);
-    let test_file_path = Path::new(test_file);
+    let test_file_key = relative_key(Path::new(test_file), project_root_path);
     let shared = AtomicBool::new(false);
 
     // A cold parse benefits from wide parallelism. Once the cache is warm,
@@ -809,7 +847,7 @@ pub fn process_coverage_with_shared(
     let process = |(filename, executed_lines): (&String, &mut Vec<usize>)| {
         let filepath = Path::new(filename);
 
-        let relative = filepath.strip_prefix(project_root_path).ok()?;
+        let relative = relative_key(filepath, project_root_path)?;
         if filepath.extension().and_then(|s| s.to_str()) != Some("py") {
             return None;
         }
@@ -840,7 +878,9 @@ pub fn process_coverage_with_shared(
         }
         // Support files can contain caches. Edits to those files already
         // trigger a full run, so they do not need a per-test database link.
-        if filepath != test_file_path && is_test_support(relative) {
+        if test_file_key.as_ref() != Some(&relative)
+            && is_test_support(Path::new(relative.as_ref()))
+        {
             return None;
         }
         if checksums.is_empty() {
@@ -860,7 +900,7 @@ pub fn process_coverage_with_shared(
         }
 
         Some(Fingerprint {
-            filename: make_relative(&fp.filename, project_root),
+            filename: relative.into_owned(),
             checksums,
             file_hash: fp.file_hash.clone(),
             mtime: fp.mtime,
@@ -1131,6 +1171,21 @@ mod tests {
             !filenames.contains(&"site.py".to_string()),
             "Should skip venv Python files"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_volume_prefixes_preserve_root_boundaries() {
+        for (path, root) in [
+            (r"\\?\D:\repo\pkg\mod.py", r"d:\repo"),
+            (r"d:\repo\pkg\mod.py", r"\\?\D:\repo"),
+            (r"\\?\UNC\host\share\repo\pkg\mod.py", r"\\host\share\repo"),
+        ] {
+            assert_eq!(make_relative(path, root), "pkg/mod.py");
+        }
+        for path in [r"\\?\E:\repo\mod.py", r"\\?\D:\repo2\mod.py"] {
+            assert_eq!(make_relative(path, r"D:\repo"), path);
+        }
     }
 
     #[test]

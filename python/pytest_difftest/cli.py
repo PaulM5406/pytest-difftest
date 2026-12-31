@@ -68,7 +68,6 @@ def merge_databases(output: str, inputs: list[str], *, expected_commit: str | No
                     total_tests += result.test_execution_count
             finally:
                 db.close()
-            del db  # Release SQLite's file handle before replacing the output.
             if destination:
                 staged.replace(destination)
             else:

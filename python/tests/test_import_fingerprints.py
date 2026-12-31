@@ -159,7 +159,8 @@ def test_shared_call_mapping_handles_decorators_generated_code_and_fallback(tmp_
         "        def inner(): return 3\n"
         "        return inner()\n"
     )
-    module.write_text(source)
+    # Compare the same source bytes on Windows, where write_text translates LF to CRLF.
+    module.write_bytes(source.encode())
     blocks = _core.parse_module(source)
 
     def match(line, name):

@@ -4,6 +4,10 @@ Direct tests for the _core Rust module (fingerprint, cache, database).
 These tests use tmp_path (standard pytest) instead of pytester.
 """
 
+import sys
+
+import pytest
+
 from pytest_difftest import _core
 
 
@@ -87,6 +91,19 @@ def test_coverage_batches_preserve_results_and_cache_counters(tmp_path):
     assert cache.stats()[:2] == (123, 120)
     cache.clear()
     assert cache.stats() == (0, 0, 0.0)
+
+
+def test_close_releases_database_file(tmp_path):
+    path = tmp_path / "staged.db"
+    db = _core.PytestDiffDatabase(str(path))
+    db.set_metadata("key", "value")
+    db.close()
+    db.close()
+    # Windows requires the file handle to be closed before replacement.
+    destination = path.replace(tmp_path / "published.db")
+    with pytest.raises(RuntimeError, match="closed"):
+        db.get_stats()
+    assert _core.PytestDiffDatabase(str(destination)).get_metadata("key") == "value"
 
 
 def test_database_stats_empty(tmp_path):
@@ -177,6 +194,34 @@ def test_detect_changes_returns_relative_paths(tmp_path):
         assert not path.startswith("/"), f"Expected relative path, got: {path}"
     # Should contain the relative path
     assert "src/module.py" in changes.modified
+
+
+def test_nested_coverage_matches_scan_and_changed_blocks(tmp_path):
+    root = str(tmp_path)
+    db_path = str(tmp_path / "test.db")
+    source = tmp_path / "pkg/mod.py"
+    source.parent.mkdir()
+    source.write_text("def value():\n    return 1\n")
+    _core.save_baseline(db_path, root, False, [])
+
+    filename = str(source)
+    if sys.platform == "win32":
+        # Rust's canonical paths can include a verbatim prefix and a different drive case.
+        filename = "\\\\?\\" + filename[0].swapcase() + filename[1:]
+    assert _core.calculate_fingerprint(filename, root).filename == "pkg/mod.py"
+    fps = _core.process_coverage_data(
+        {filename: [2]}, root, str(tmp_path / "test_mod.py"), False, []
+    )
+    assert [fp.filename for fp in fps] == ["pkg/mod.py"]
+    assert _core.sources_unchanged(root, {"pkg/mod.py": fps[0].file_hash})
+    db = _core.PytestDiffDatabase(db_path)
+    db.save_test_execution("test_mod.py::test_value", fps, 0.1, False)
+
+    source.write_text("def value():\n    return 2\n")
+    changes = _core.detect_changes(db_path, root, [])
+    assert changes.modified == ["pkg/mod.py"]
+    assert not changes.requires_full_run
+    assert db.get_affected_tests(changes.changed_blocks) == ["test_mod.py::test_value"]
 
 
 def test_parallel_scan_detects_replacements_and_unreadable_source(tmp_path):

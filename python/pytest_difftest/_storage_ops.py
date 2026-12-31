@@ -46,7 +46,7 @@ def download_remote_databases(
         exclude_key = None
         if isinstance(storage, LocalStorage):
             if isinstance(exclude, Path) and exclude.is_relative_to(storage.root):
-                exclude_key = str(exclude.relative_to(storage.root))
+                exclude_key = exclude.relative_to(storage.root).as_posix()
         elif isinstance(exclude, str) and exclude.startswith(base_url):
             exclude_key = exclude.removeprefix(base_url)
         return storage.download_all(dest_dir, exclude_key=exclude_key)

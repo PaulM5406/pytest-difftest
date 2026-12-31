@@ -246,6 +246,10 @@ output. An empty input directory or prefix fails the merge.
 
 Inspect a baseline database for diagnostics — useful for debugging test selection.
 
+Source paths are stored relative to the project root with forward slashes on
+all platforms. `--file` accepts both `src/models.py` and `src\models.py`. Rebuild
+older Windows baselines with `pytest --diff-baseline` to refresh stored paths.
+
 ```bash
 # Show database summary (test count, file count, baselines, commit)
 pytest-difftest inspect .pytest_cache/pytest-difftest/pytest_difftest.db

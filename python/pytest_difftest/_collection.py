@@ -18,6 +18,8 @@ _LRU_WRAPPER = type(functools.cache(id))
 class CollectionTracker:
     def __init__(self, root: Path) -> None:
         self._root = os.path.join(str(root.resolve()), "")
+        alias = os.path.join(str(root), "")
+        self._alias = alias if alias != self._root else None
         prefix = os.path.join(str(Path(sys.prefix).resolve()), "")
         self._venv = prefix if prefix.startswith(self._root) and prefix != self._root else None
         self._calls: dict[str, set[tuple[int, str]]] = defaultdict(set)
@@ -63,11 +65,17 @@ class CollectionTracker:
         _monitoring.set_events(tool_id, 0)
         _monitoring.register_callback(tool_id, _monitoring.events.PY_START, None)
 
+    def resolve_filename(self, filename: str) -> str:
+        """Match imported filenames to coverage.py without resolving every call on disk."""
+        if self._alias and filename.startswith(self._alias):
+            return self._root + filename[len(self._alias) :]
+        return filename
+
     def _record(self, code: CodeType) -> None:
         # Plain module and class bodies also emit PY_START on every import.
         if not code.co_flags & CO_OPTIMIZED:
             return
-        filename = code.co_filename
+        filename = self.resolve_filename(code.co_filename)
         if not filename.startswith(self._root) or not filename.endswith(".py"):
             return
         if self._venv is not None and filename.startswith(self._venv):
@@ -122,7 +130,10 @@ class CacheTracker(CollectionTracker):
                 continue
             namespace = vars(module)
             path = namespace.get("__file__")
-            if not isinstance(path, str) or not path.startswith(self._root):
+            if not isinstance(path, str):
+                continue
+            path = self.resolve_filename(path)
+            if not path.startswith(self._root):
                 continue
             if self._venv and path.startswith(self._venv):
                 continue
@@ -144,7 +155,9 @@ class CacheTracker(CollectionTracker):
             func = value.func
         else:
             return
-        if type(func) is FunctionType and func.__code__.co_filename.startswith(self._root):
+        if type(func) is FunctionType and self.resolve_filename(
+            func.__code__.co_filename
+        ).startswith(self._root):
             self._codes[id(func.__code__)] = func.__code__
 
     def _enable(self, tool_id: int) -> None:
@@ -166,7 +179,7 @@ class CacheTracker(CollectionTracker):
 
     def _start_code(self, code: CodeType, offset: int) -> None:
         if id(code) in self._codes:
-            self.observed[code.co_filename].add(code.co_firstlineno)
+            self.observed[self.resolve_filename(code.co_filename)].add(code.co_firstlineno)
             self._depth += 1
             if self._depth == 1:
                 events = _monitoring.events
